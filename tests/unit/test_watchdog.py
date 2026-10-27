@@ -239,3 +239,326 @@ def test_the_daily_summary_lists_open_problems_and_an_unreadable_kernel_log():
     assert lines[0] == "Daily check: 1 open problem(s)"
     assert "open for 2 h 0 min: the VM's disk is 95% full" in lines[1]
     assert any("kernel log: not readable" in line for line in lines)
+
+
+# --- collect_facts ----------------------------------------------------------
+
+def ok(stdout, stderr=""):
+    return subprocess.CompletedProcess([], 0, stdout, stderr)
+
+
+def failed(stderr, code=1):
+    return subprocess.CompletedProcess([], code, "", stderr)
+
+
+class FakeRun:
+    """Stands in for subprocess.run: `docker inspect <name>` answers from a map,
+    `docker logs` and `journalctl` from one canned result each. Records every argv."""
+
+    def __init__(self, inspect=None, logs=None, journal=None):
+        self.inspect = inspect or {}
+        self.logs = logs or ok("")
+        self.journal = journal or ok("")
+        self.calls = []
+
+    def __call__(self, argv, **kwargs):
+        self.calls.append(argv)
+        if argv[:2] == ["docker", "inspect"]:
+            result = self.inspect[argv[-1]]
+            if isinstance(result, Exception):
+                raise result
+            return result
+        if argv[:2] == ["docker", "logs"]:
+            return self.logs
+        return self.journal
+
+
+class FakeResponse:
+    def __init__(self, status=200):
+        self.status = status
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+def fake_opener(error=None, status=200):
+    def opener(request, timeout):
+        opener.calls.append(request)
+        if error:
+            raise error
+        return FakeResponse(status)
+    opener.calls = []
+    return opener
+
+
+def inspected(status="running", health=None, restarts=0, cid=BOT_ID,
+              started="2026-10-21T10:32:50.146088384Z"):
+    state = {"Status": status, "StartedAt": started}
+    if health:
+        state["Health"] = {"Status": health}
+    return ok(f"{json.dumps(state)}|{restarts}|{cid}\n")
+
+
+def fake_root(tmp_path, crash=("202610230707",)):
+    (tmp_path / "proc/sys/kernel/random").mkdir(parents=True)
+    (tmp_path / "proc/sys/kernel/random/boot_id").write_text("boot-9\n")
+    (tmp_path / "proc/uptime").write_text("12345.67 999.0\n")
+    (tmp_path / "proc/meminfo").write_text("MemTotal: 8000000 kB\nMemFree: 1 kB\nMemAvailable: 2000000 kB\n")
+    (tmp_path / "var/crash").mkdir(parents=True)
+    for name in crash:
+        entry = tmp_path / "var/crash" / name
+        entry.mkdir()
+        os.utime(entry, (1792738071, 1792738071))
+    return tmp_path
+
+
+def collect(run, tmp_path, containers=("rag-bot-1",), probes=None, opener=None):
+    return wd.collect_facts(run, opener or fake_opener(), NOW, since=NOW - 300, containers=list(containers),
+                            probes=probes or {}, root=fake_root(tmp_path), heartbeat=tmp_path / "bot_state.json")
+
+
+def stamp_of(t):
+    return datetime.fromtimestamp(t, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000000000Z")
+
+
+def test_collect_reads_status_restarts_and_start_time(tmp_path):
+    facts = collect(FakeRun({"rag-bot-1": inspected(restarts=2, health="healthy")}), tmp_path)
+    c = facts["containers"]["rag-bot-1"]
+    assert (c["id"], c["status"], c["health"], c["restarts"]) == (BOT_ID, "running", "healthy", 2)
+    expected = datetime(2026, 10, 21, 10, 32, 50, tzinfo=timezone.utc).timestamp() + 0.146088384
+    assert c["started_at"] == pytest.approx(expected)
+    assert facts["docker_error"] is None
+    assert facts["heartbeat_mtime"] is None
+
+
+def test_collect_marks_a_missing_container(tmp_path):
+    facts = collect(FakeRun({"rag-bot-1": failed("Error: No such object: rag-bot-1\n")}), tmp_path)
+    assert facts["containers"]["rag-bot-1"] is None
+    assert facts["docker_error"] is None
+    assert facts["logs"] is None
+
+
+def test_collect_reports_docker_down(tmp_path):
+    down = failed("Cannot connect to the Docker daemon at unix:///var/run/docker.sock\n")
+    facts = collect(FakeRun({"rag-bot-1": down}), tmp_path)
+    assert "Cannot connect" in facts["docker_error"]
+    assert facts["logs"] is None
+
+
+def test_collect_reports_a_missing_docker_binary(tmp_path):
+    facts = collect(FakeRun({"rag-bot-1": FileNotFoundError("docker")}), tmp_path)
+    assert facts["docker_error"]
+
+
+def test_collect_reads_the_host(tmp_path):
+    facts = collect(FakeRun({"rag-bot-1": inspected()}), tmp_path)
+    assert facts["boot_id"] == "boot-9"
+    assert facts["uptime_s"] == pytest.approx(12345.67)
+    assert facts["mem_available_pct"] == pytest.approx(25.0)
+    assert facts["crash_entries"] == ["202610230707|1792738071"]
+    assert 0.0 < facts["disk_used_pct"] < 100.0
+
+
+def test_collect_counts_kernel_faults_since_the_last_run(tmp_path):
+    log = ("traps: python[1] general protection fault ip:1\n"
+           "bochs-drm 0000:00:01.0: [drm] Registered 1 planes\n"
+           "python3.13[2]: segfault at 145 ip 2\n")
+    run = FakeRun({"rag-bot-1": inspected()}, journal=ok(log))
+    facts = collect(run, tmp_path)
+    assert facts["kernel_faults"] == 2
+    assert facts["kernel_sample"].startswith("python3.13[2]: segfault")
+    journal_call = [c for c in run.calls if c[0] == "journalctl"][0]
+    assert f"@{int(NOW - 300)}" in journal_call
+
+
+def test_collect_reports_an_unreadable_kernel_log(tmp_path):
+    hint = ok("", "Hint: You are currently not seeing messages from other users and the system.\n")
+    facts = collect(FakeRun({"rag-bot-1": inspected()}, journal=hint), tmp_path)
+    assert facts["kernel_faults"] is None
+
+
+def test_the_heartbeat_is_the_state_file_mtime(tmp_path):
+    beat = tmp_path / "bot_state.json"
+    beat.write_text("{}")
+    os.utime(beat, (NOW - 42, NOW - 42))
+    facts = collect(FakeRun({"rag-bot-1": inspected()}), tmp_path)
+    assert facts["heartbeat_mtime"] == NOW - 42
+
+
+def test_collect_scans_the_bot_log(tmp_path):
+    lines = [
+        f"{stamp_of(NOW - 3000)} Failed to initialize Phoenix: boom. Continuing without observability.",
+        f"{stamp_of(NOW - 3000)} [worker] Unavailable notice sent",   # before the last run: not counted
+        f"{stamp_of(NOW - 100)} [worker] Unavailable notice sent",
+        f"{stamp_of(NOW - 90)} ERROR: AADSTS7000222 is terminal — retrying will not fix it. Rotate the secret.",
+        f"{stamp_of(NOW - 80)} ERROR: rag-worker thread died; restarting it",
+    ] + [f"{stamp_of(NOW - 50)} Transient Graph failure (ReadTimeout for x); not retried"] * 3
+    run = FakeRun({"rag-bot-1": inspected()}, logs=ok("\n".join(lines) + "\n"))
+    facts = collect(run, tmp_path)
+    assert facts["logs"] == {"tracing_off": True, "auth": 1, "unavailable": 1, "worker_died": 1, "graph": 3}
+    logs_call = [c for c in run.calls if c[:2] == ["docker", "logs"]][0]
+    assert "--timestamps" in logs_call
+
+
+def test_collect_probes_each_backend(tmp_path):
+    probes = {"ollama": "http://gpu:11434/api/version"}
+    good = collect(FakeRun({"rag-bot-1": inspected()}), tmp_path / "a", probes=probes)
+    bad = collect(FakeRun({"rag-bot-1": inspected()}), tmp_path / "b", probes=probes,
+                  opener=fake_opener(error=urllib.error.URLError("refused")))
+    assert good["probes"] == {"ollama": None}
+    assert bad["probes"]["ollama"].startswith("URLError")
+
+
+# --- card / send ------------------------------------------------------------
+
+def test_the_card_is_a_teams_adaptive_card():
+    payload = wd.card(["⚠️ rag-bot-1 is restarting"], "srv-agent-01")
+    attachment = payload["attachments"][0]
+    assert payload["type"] == "message"
+    assert attachment["contentType"] == "application/vnd.microsoft.card.adaptive"
+    texts = [block["text"] for block in attachment["content"]["body"]]
+    assert "srv-agent-01" in texts[0]
+    assert "rag-bot-1 is restarting" in texts[1]
+
+
+def test_send_posts_the_card_as_json():
+    opener = fake_opener(status=202)
+    wd.send("https://example.invalid/hook", {"a": 1}, opener=opener)
+    request = opener.calls[0]
+    assert request.get_method() == "POST"
+    assert request.get_header("Content-type") == "application/json"
+    assert json.loads(request.data) == {"a": 1}
+
+
+# --- main (VM mode) -----------------------------------------------------------
+
+SECRET_URL = "https://prod.example.invalid/workflows/SECRET-SIG"
+
+
+@pytest.fixture
+def env(tmp_path, monkeypatch):
+    """main() wired to tmp files, a fake collector and a recording sender."""
+    hook = tmp_path / "hook"
+    hook.write_text(SECRET_URL + "\n")
+    monkeypatch.setattr(wd, "WEBHOOK_FILE", hook)
+    sent = []
+    monkeypatch.setattr(wd, "send", lambda url, payload: sent.append((url, payload)))
+    box = {"facts": make_facts(), "calls": []}
+
+    def fake_collect(*args, **kwargs):
+        box["calls"].append(args)
+        return box["facts"]
+
+    monkeypatch.setattr(wd, "collect_facts", fake_collect)
+    monkeypatch.setattr(wd.time, "time", lambda: NOW)
+    state = tmp_path / "state.json"
+    state.write_text(json.dumps({"last_run": NOW - 300, "baseline": BASELINE, "active": {}, "seen": []}))
+    return {"state": state, "sent": sent, "box": box, "tmp": tmp_path}
+
+
+def run_main(env, *flags):
+    return wd.main([*flags, "--state", str(env["state"])])
+
+
+def test_main_sends_a_new_problem_and_saves_state(env):
+    env["box"]["facts"] = make_facts(bot=running(status="restarting"))
+    assert run_main(env) == 0
+    (url, payload), = env["sent"]
+    assert url == SECRET_URL
+    assert "rag-bot-1 is restarting" in json.dumps(payload, ensure_ascii=False)
+    saved = json.loads(env["state"].read_text())
+    assert "down:rag-bot-1" in saved["active"]
+    assert "down:rag-bot-1" in saved["seen"]
+    assert saved["last_run"] == NOW
+
+
+def test_a_healthy_run_sends_nothing_and_saves(env):
+    assert run_main(env) == 0
+    assert env["sent"] == []
+    assert json.loads(env["state"].read_text())["last_run"] == NOW
+
+
+def test_a_flaky_problem_alerts_on_the_second_run(env):
+    env["box"]["facts"] = make_facts(probes={"ollama": "TimeoutError: timed out"})
+    assert run_main(env) == 0
+    assert env["sent"] == []
+    assert run_main(env) == 0
+    assert len(env["sent"]) == 1
+
+
+def test_a_failed_webhook_keeps_the_state_for_a_retry(env, monkeypatch, capsys):
+    env["box"]["facts"] = make_facts(bot=running(restarts=3))
+
+    def boom(url, payload):
+        raise urllib.error.URLError(f"cannot reach {url}")
+
+    monkeypatch.setattr(wd, "send", boom)
+    before = env["state"].read_text()
+    assert run_main(env) == 1
+    assert env["state"].read_text() == before
+    out = capsys.readouterr()
+    assert "SECRET-SIG" not in out.out + out.err
+
+
+def test_a_corrupt_state_file_starts_fresh(env):
+    env["state"].write_text("{not json")
+    env["box"]["facts"] = make_facts(bot=running(restarts=5))
+    assert run_main(env) == 0
+    assert env["sent"] == []
+    assert json.loads(env["state"].read_text())["baseline"]["containers"]["rag-bot-1"]["restarts"] == 5
+
+
+def test_dry_run_sends_and_saves_nothing(env):
+    env["box"]["facts"] = make_facts(bot=running(status="exited"))
+    before = env["state"].read_text()
+    assert run_main(env, "--dry-run") == 0
+    assert env["sent"] == []
+    assert env["state"].read_text() == before
+
+
+def test_without_a_webhook_file_the_run_fails_and_keeps_state(env, monkeypatch):
+    monkeypatch.setattr(wd, "WEBHOOK_FILE", env["tmp"] / "absent")
+    env["box"]["facts"] = make_facts(bot=running(status="exited"))
+    before = env["state"].read_text()
+    assert run_main(env) == 1
+    assert env["state"].read_text() == before
+
+
+def test_the_daily_summary_is_sent_and_touches_no_state(env):
+    before = env["state"].read_text()
+    assert run_main(env, "--daily") == 0
+    (_, payload), = env["sent"]
+    assert "Daily check: all clear" in json.dumps(payload, ensure_ascii=False)
+    assert env["state"].read_text() == before
+
+
+def test_probes_come_from_the_command_line(env):
+    assert run_main(env, "--probe", "ollama=http://gpu:11434/api/version", "--probe", "qdrant=http://gpu:6333/readyz") == 0
+    probes = env["box"]["calls"][0][5]
+    assert probes == {"ollama": "http://gpu:11434/api/version", "qdrant": "http://gpu:6333/readyz"}
+
+
+# --- guards -----------------------------------------------------------------
+
+def test_the_watchdog_imports_only_the_standard_library():
+    """It runs on the VM's bare python3 and macOS /usr/bin/python3: a repo or
+    third-party import would make every cron run die with ModuleNotFoundError."""
+    tree = ast.parse(Path(wd.__file__).read_text(encoding="utf-8"))
+    names = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            names |= {alias.name.split(".")[0] for alias in node.names}
+        elif isinstance(node, ast.ImportFrom) and node.level == 0:
+            names.add(node.module.split(".")[0])
+    assert names <= set(sys.stdlib_module_names)
+
+
+def test_the_log_lines_it_watches_still_exist_in_the_bot():
+    """A reworded print() in the bot would silently switch a watchdog check off."""
+    source = "".join(Path(p).read_text(encoding="utf-8")
+                     for p in ("channels/teams/bot.py", "channels/teams/auth.py", "rag/observability.py"))
+    for needle in (wd.LOG_TRACING_OFF, *wd.LOG_AUTH, wd.LOG_UNAVAILABLE, wd.LOG_WORKER_DIED, wd.LOG_GRAPH):
+        assert needle in source, needle

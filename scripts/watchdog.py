@@ -15,6 +15,17 @@ nothing gets installed on a VM three teams share. Setup: SETUP.md, "Watchdog ale
 """
 from __future__ import annotations
 
+import argparse
+import json
+import shutil
+import socket
+import subprocess
+import sys
+import time
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+
 WATCHED = ("rag-bot-1", "rag-phoenix-1")
 BOT = "rag-bot-1"
 # The bot rewrites bot_state.json at the end of every poll (5s in business
@@ -41,6 +52,13 @@ LOG_GRAPH = "Transient Graph failure"
 # Problems that must be seen on two runs in a row before they alert: one failed
 # probe, a burst of Graph timeouts or one dropped SSH is weather, not an outage.
 CONFIRM_PREFIXES = ("probe:", "graph", "outside:")
+REPO = Path(__file__).resolve().parent.parent
+HEARTBEAT_FILE = REPO / "channels/teams/data/bot_state.json"
+STATE_FILE = Path.home() / ".local/state/compliance-bot-watchdog.json"
+# A secret: whoever holds the URL can post into the chat. Never print it.
+WEBHOOK_FILE = Path.home() / ".config/compliance-bot/watchdog-webhook-url"
+FAULT_PATTERNS = ("traps:", "segfault", "general protection")
+UNREADABLE_JOURNAL_HINT = "not seeing messages from other users"
 
 
 def _ago(seconds: float) -> str:
@@ -206,3 +224,240 @@ def summary(facts: dict, state: dict) -> list[str]:
     last = state.get("last_run")
     lines.append(f"• last 5-minute check: {_ago(now - last)} ago" if last else "• last 5-minute check: never")
     return lines
+
+
+def _docker_time(value: str) -> float:
+    """Docker timestamps are UTC with nanoseconds ("...50.146088384Z"), which
+    datetime.fromisoformat rejects before Python 3.11."""
+    base, _, fraction = value.rstrip("Z").partition(".")
+    seconds = datetime.strptime(base, "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc).timestamp()
+    return seconds + (float("0." + fraction) if fraction else 0.0)
+
+
+def _scan_logs(run, started_at: float, since: float) -> dict | None:
+    """Count the bot's failure lines since the last run, and whether tracing
+    failed to start at any point since the container started."""
+    try:
+        r = run(["docker", "logs", "--timestamps", "--since", str(int(started_at)), BOT],
+                capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if r.returncode != 0:
+        return None
+    logs = {"tracing_off": False, "auth": 0, "unavailable": 0, "worker_died": 0, "graph": 0}
+    for line in (r.stdout + r.stderr).splitlines():
+        stamp, _, text = line.partition(" ")
+        try:
+            t = _docker_time(stamp)
+        except ValueError:
+            continue
+        if LOG_TRACING_OFF in text:
+            logs["tracing_off"] = True
+        if t <= since:
+            continue
+        logs["auth"] += any(p in text for p in LOG_AUTH)
+        logs["unavailable"] += LOG_UNAVAILABLE in text
+        logs["worker_died"] += LOG_WORKER_DIED in text
+        logs["graph"] += LOG_GRAPH in text
+    return logs
+
+
+def _kernel(run, since: float) -> tuple[int | None, str]:
+    try:
+        r = run(["journalctl", "-k", "--since", f"@{int(since)}", "-o", "cat", "--no-pager"],
+                capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return None, ""
+    if r.returncode != 0 or UNREADABLE_JOURNAL_HINT in r.stderr + r.stdout:
+        return None, ""
+    faults = [line for line in r.stdout.splitlines() if any(p in line for p in FAULT_PATTERNS)]
+    return len(faults), (faults[-1][:200] if faults else "")
+
+
+def _host(root: Path) -> dict:
+    """Boot id, uptime, memory, the /var/crash listing and disk use. None of it
+    needs root: /var/crash is world-listable even though its files are not."""
+    out = {"boot_id": "", "uptime_s": 0.0, "crash_entries": [], "disk_used_pct": 0.0, "mem_available_pct": 100.0}
+    try:
+        out["boot_id"] = (root / "proc/sys/kernel/random/boot_id").read_text().strip()
+    except OSError:
+        pass
+    try:
+        out["uptime_s"] = float((root / "proc/uptime").read_text().split()[0])
+    except (OSError, ValueError, IndexError):
+        pass
+    try:
+        info = dict(line.split(":", 1) for line in (root / "proc/meminfo").read_text().splitlines() if ":" in line)
+        out["mem_available_pct"] = 100.0 * int(info["MemAvailable"].split()[0]) / int(info["MemTotal"].split()[0])
+    except (OSError, KeyError, ValueError, ZeroDivisionError):
+        pass
+    try:
+        out["crash_entries"] = sorted(f"{p.name}|{int(p.stat().st_mtime)}" for p in (root / "var/crash").iterdir())
+    except OSError:
+        pass
+    usage = shutil.disk_usage(root)
+    out["disk_used_pct"] = 100.0 * usage.used / usage.total
+    return out
+
+
+def _probe(opener, url: str) -> str | None:
+    try:
+        with opener(urllib.request.Request(url, method="GET"), timeout=10) as response:
+            return None if response.status < 400 else f"HTTP {response.status}"
+    except Exception as e:  # any failure is the answer: the backend did not respond
+        return f"{type(e).__name__}: {e}"[:160]
+
+
+def collect_facts(run, opener, now: float, since: float, containers: list[str], probes: dict[str, str],
+                  root: Path = Path("/"), heartbeat: Path = HEARTBEAT_FILE) -> dict:
+    """Observe; never change anything. `run` is subprocess.run, `opener` is
+    urllib.request.urlopen and `root` is "/" -- all injected for tests."""
+    facts: dict = {"now": now, "docker_error": None, "containers": {}, "heartbeat_mtime": None, "logs": None}
+    for name in containers:
+        try:
+            r = run(["docker", "inspect", "-f", "{{json .State}}|{{.RestartCount}}|{{.Id}}", name],
+                    capture_output=True, text=True, timeout=30)
+        except (OSError, subprocess.SubprocessError) as e:
+            facts["docker_error"] = f"{type(e).__name__}: {e}"
+            break
+        if r.returncode != 0:
+            if "No such" in r.stderr:
+                facts["containers"][name] = None
+                continue
+            facts["docker_error"] = r.stderr.strip() or f"docker inspect exited {r.returncode}"
+            break
+        state_json, restarts, cid = r.stdout.strip().rsplit("|", 2)
+        state = json.loads(state_json)
+        facts["containers"][name] = {
+            "id": cid,
+            "status": state["Status"],
+            "health": (state.get("Health") or {}).get("Status"),
+            "restarts": int(restarts),
+            "started_at": _docker_time(state["StartedAt"]),
+        }
+
+    bot = facts["containers"].get(BOT)
+    if bot and not facts["docker_error"]:
+        facts["logs"] = _scan_logs(run, bot["started_at"], since)
+    try:
+        facts["heartbeat_mtime"] = heartbeat.stat().st_mtime
+    except FileNotFoundError:
+        pass
+    facts["kernel_faults"], facts["kernel_sample"] = _kernel(run, since)
+    facts["probes"] = {name: _probe(opener, url) for name, url in probes.items()}
+    facts.update(_host(root))
+    return facts
+
+
+def card(messages: list[str], host: str) -> dict:
+    """A Teams Workflows webhook expects a message with one Adaptive Card attachment."""
+    return {
+        "type": "message",
+        "attachments": [{
+            "contentType": "application/vnd.microsoft.card.adaptive",
+            "content": {
+                "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+                "type": "AdaptiveCard",
+                "version": "1.4",
+                "body": [
+                    {"type": "TextBlock", "text": f"compliance-bot watchdog on {host}", "weight": "Bolder", "wrap": True},
+                    {"type": "TextBlock", "text": "\n\n".join(messages), "wrap": True},
+                ],
+            },
+        }],
+    }
+
+
+def send(url: str, payload: dict, opener=urllib.request.urlopen) -> None:
+    request = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"),
+                                     headers={"Content-Type": "application/json"}, method="POST")
+    with opener(request, timeout=15) as response:
+        if response.status >= 300:
+            raise RuntimeError(f"webhook answered HTTP {response.status}")
+
+
+def _deliver(url: str | None, payload: dict, stamp: str) -> int:
+    if not url:
+        print(f"{stamp} no webhook URL in {WEBHOOK_FILE}; nothing was sent", file=sys.stderr)
+        return 1
+    try:
+        send(url, payload)
+    except Exception as e:  # report the type only: some urllib errors embed the (secret) URL
+        print(f"{stamp} webhook failed ({type(e).__name__}); will retry next run", file=sys.stderr)
+        return 1
+    return 0
+
+
+def load_state(path: Path) -> dict:
+    """Missing or unreadable -> a fresh start. A corrupt file must not stop the
+    watchdog (this VM corrupted files in memory on 2026-10-21); a fresh baseline
+    only costs one run of history."""
+    try:
+        return json.loads(path.read_text())
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as e:
+        print(f"state file {path} unreadable ({type(e).__name__}); starting fresh", file=sys.stderr)
+        return {}
+
+
+def save_state(path: Path, state: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(state, indent=1))
+    tmp.replace(path)
+
+
+def _webhook_url() -> str | None:
+    try:
+        return WEBHOOK_FILE.read_text().strip() or None
+    except FileNotFoundError:
+        return None
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    p.add_argument("--dry-run", action="store_true", help="print the messages; send and save nothing")
+    p.add_argument("--test", action="store_true", help="send one test message and exit")
+    p.add_argument("--daily", action="store_true", help="send the status summary and exit")
+    p.add_argument("--containers", default=",".join(WATCHED), help="comma-separated container names")
+    p.add_argument("--probe", action="append", default=[], metavar="NAME=URL",
+                   help="a backend URL that must answer (repeatable)")
+    p.add_argument("--state", type=Path, default=None)
+    args = p.parse_args(argv)
+
+    now = time.time()
+    stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))
+    host = socket.gethostname()
+    url = _webhook_url()
+
+    if args.test:
+        return _deliver(url, card(["✅ Test message: the watchdog can reach this chat."], host), stamp)
+
+    state_path = args.state or STATE_FILE
+    state = load_state(state_path)
+    probes = dict(item.split("=", 1) for item in args.probe)
+    since = state.get("last_run", now - FIRST_RUN_LOOKBACK_S)
+    facts = collect_facts(subprocess.run, urllib.request.urlopen, now, since, args.containers.split(","), probes)
+
+    if args.daily:
+        lines = summary(facts, state)
+        for line in lines:
+            print(f"{stamp} {line}")
+        return 0 if args.dry_run else _deliver(url, card(lines, host), stamp)
+
+    raw, baseline = evaluate(facts, state.get("baseline", {}))
+    problems = confirm(raw, set(state.get("seen", [])))
+    messages, active = plan_messages(problems, state.get("active", {}), now)
+    for m in messages:
+        print(f"{stamp} {m}")
+    if args.dry_run:
+        return 0
+    if messages and _deliver(url, card(messages, host), stamp) != 0:
+        return 1  # state untouched: the next run sees the same problems and re-sends
+    save_state(state_path, {"last_run": now, "baseline": baseline, "active": active, "seen": sorted(raw)})
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
