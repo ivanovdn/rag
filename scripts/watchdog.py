@@ -22,6 +22,7 @@ import socket
 import subprocess
 import sys
 import time
+import traceback
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
@@ -35,9 +36,11 @@ REMIND_EVERY_S = 4 * 3600
 FIRST_RUN_LOOKBACK_S = 300
 DISK_MAX_USED_PCT = 90.0
 MEM_MIN_AVAILABLE_PCT = 10.0
-# At 5s polling a 5-minute window holds ~60 polls; 10 failures is most of a
-# minute's worth, and it must repeat on the next run (CONFIRM_PREFIXES).
-GRAPH_FAILS_PER_RUN = 10
+# Failed chat-list polls per run. The bot prints LOG_GRAPH once per poll whose
+# chat list did not come back, whatever the cause (timeout, 5xx, 429, 403). In
+# idle hours it polls every 30s and a timeout adds 10s, so an outage leaves ~7
+# per 5-minute run; 5 catches that, and it must repeat on the next run (CONFIRM_PREFIXES).
+GRAPH_FAILS_PER_RUN = 5
 WATCHDOG_MAX_AGE_S = 900
 
 # Lines the bot prints (channels/teams/bot.py, channels/teams/auth.py,
@@ -48,7 +51,7 @@ LOG_TRACING_OFF = "Failed to initialize Phoenix"
 LOG_AUTH = ("is terminal — retrying will not fix it", "Error refreshing token")
 LOG_UNAVAILABLE = "[worker] Unavailable notice sent"
 LOG_WORKER_DIED = "rag-worker thread died"
-LOG_GRAPH = "Transient Graph failure"
+LOG_GRAPH = "WARNING: chat list fetch incomplete"
 # Problems that must be seen on two runs in a row before they alert: one failed
 # probe, a burst of Graph timeouts or one dropped SSH is weather, not an outage.
 CONFIRM_PREFIXES = ("probe:", "graph", "outside:")
@@ -246,7 +249,7 @@ def _scan_logs(run, started_at: float, since: float) -> dict | None:
     failed to start at any point since the container started."""
     try:
         r = run(["docker", "logs", "--timestamps", "--since", str(int(started_at)), BOT],
-                capture_output=True, text=True, timeout=60)
+                capture_output=True, text=True, errors="replace", timeout=60)
     except (OSError, subprocess.SubprocessError):
         return None
     if r.returncode != 0:
@@ -272,7 +275,7 @@ def _scan_logs(run, started_at: float, since: float) -> dict | None:
 def _kernel(run, since: float) -> tuple[int | None, str]:
     try:
         r = run(["journalctl", "-k", "--since", f"@{int(since)}", "-o", "cat", "--no-pager"],
-                capture_output=True, text=True, timeout=60)
+                capture_output=True, text=True, errors="replace", timeout=60)
     except (OSError, subprocess.SubprocessError):
         return None, ""
     if r.returncode != 0 or UNREADABLE_JOURNAL_HINT in r.stderr + r.stdout:
@@ -302,8 +305,11 @@ def _host(root: Path) -> dict:
         out["crash_entries"] = sorted(f"{p.name}|{int(p.stat().st_mtime)}" for p in (root / "var/crash").iterdir())
     except OSError:
         pass
-    usage = shutil.disk_usage(root)
-    out["disk_used_pct"] = 100.0 * usage.used / usage.total
+    try:
+        usage = shutil.disk_usage(root)
+        out["disk_used_pct"] = 100.0 * usage.used / usage.total
+    except (OSError, ZeroDivisionError):
+        pass
     return out
 
 
@@ -323,7 +329,7 @@ def collect_facts(run, opener, now: float, since: float, containers: list[str], 
     for name in containers:
         try:
             r = run(["docker", "inspect", "-f", "{{json .State}}|{{.RestartCount}}|{{.Id}}", name],
-                    capture_output=True, text=True, timeout=30)
+                    capture_output=True, text=True, errors="replace", timeout=30)
         except (OSError, subprocess.SubprocessError) as e:
             facts["docker_error"] = f"{type(e).__name__}: {e}"
             break
@@ -333,22 +339,26 @@ def collect_facts(run, opener, now: float, since: float, containers: list[str], 
                 continue
             facts["docker_error"] = r.stderr.strip() or f"docker inspect exited {r.returncode}"
             break
-        state_json, restarts, cid = r.stdout.strip().rsplit("|", 2)
-        state = json.loads(state_json)
-        facts["containers"][name] = {
-            "id": cid,
-            "status": state["Status"],
-            "health": (state.get("Health") or {}).get("Status"),
-            "restarts": int(restarts),
-            "started_at": _docker_time(state["StartedAt"]),
-        }
+        try:
+            state_json, restarts, cid = r.stdout.strip().rsplit("|", 2)
+            state = json.loads(state_json)
+            facts["containers"][name] = {
+                "id": cid,
+                "status": state["Status"],
+                "health": (state.get("Health") or {}).get("Status"),
+                "restarts": int(restarts),
+                "started_at": _docker_time(state["StartedAt"]),
+            }
+        except (ValueError, KeyError, TypeError, AttributeError) as e:
+            facts["docker_error"] = f"unreadable docker inspect output for {name} ({type(e).__name__})"
+            break
 
     bot = facts["containers"].get(BOT)
     if bot and not facts["docker_error"]:
         facts["logs"] = _scan_logs(run, bot["started_at"], since)
     try:
         facts["heartbeat_mtime"] = heartbeat.stat().st_mtime
-    except FileNotFoundError:
+    except OSError:
         pass
     facts["kernel_faults"], facts["kernel_sample"] = _kernel(run, since)
     facts["probes"] = {name: _probe(opener, url) for name, url in probes.items()}
@@ -400,12 +410,37 @@ def load_state(path: Path) -> dict:
     watchdog (this VM corrupted files in memory on 2026-10-21); a fresh baseline
     only costs one run of history."""
     try:
-        return json.loads(path.read_text())
+        state = json.loads(path.read_text())
     except FileNotFoundError:
         return {}
     except (OSError, ValueError) as e:
         print(f"state file {path} unreadable ({type(e).__name__}); starting fresh", file=sys.stderr)
         return {}
+    if not _state_shape_ok(state):
+        # Valid JSON of the wrong shape (a flipped bit in a key) would otherwise
+        # crash every run before save_state could replace it.
+        print(f"state file {path} has an unexpected shape; starting fresh", file=sys.stderr)
+        return {}
+    return state
+
+
+def _state_shape_ok(state) -> bool:
+    num = (int, float)
+    if not isinstance(state, dict) or not isinstance(state.get("last_run", 0), num):
+        return False
+    active, seen, base = state.get("active", {}), state.get("seen", []), state.get("baseline", {})
+    if not (isinstance(active, dict) and isinstance(seen, list) and isinstance(base, dict)):
+        return False
+    if not all(isinstance(a, dict) and isinstance(a.get("since"), num) and isinstance(a.get("alerted"), num)
+               and isinstance(a.get("text"), str) for a in active.values()):
+        return False
+    containers, crash = base.get("containers", {}), base.get("crash", [])
+    return (all(isinstance(k, str) for k in seen)
+            and isinstance(containers, dict)
+            and all(isinstance(c, dict) and isinstance(c.get("id"), str) and isinstance(c.get("restarts"), int)
+                    for c in containers.values())
+            and isinstance(base.get("boot_id", ""), str)
+            and isinstance(crash, list) and all(isinstance(x, str) for x in crash))
 
 
 def save_state(path: Path, state: dict) -> None:
@@ -418,7 +453,7 @@ def save_state(path: Path, state: dict) -> None:
 def _webhook_url() -> str | None:
     try:
         return WEBHOOK_FILE.read_text().strip() or None
-    except FileNotFoundError:
+    except OSError:
         return None
 
 
@@ -429,13 +464,16 @@ def collect_outside(run, opener, connect, now: float, target: str, gate=GATE) ->
                "heartbeat_mtime": None, "phoenix_error": None}
     try:
         connect(gate, timeout=5).close()
-    except OSError:
+    except ConnectionRefusedError:
+        pass  # the host answered, only that port is closed (Ollama down or restarting): on the network
+    except OSError as e:
         o["gate_ok"] = False
+        o["gate_error"] = type(e).__name__
         return o
     cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=5",
            "-o", "ServerAliveCountMax=2", target, f"stat -c '%n %Y' {REMOTE_WATCHDOG_STATE} {REMOTE_HEARTBEAT}"]
     try:
-        r = run(cmd, capture_output=True, text=True, timeout=45)
+        r = run(cmd, capture_output=True, text=True, errors="replace", timeout=45)
     except subprocess.TimeoutExpired:
         o["ssh_error"] = "SSH timed out: the VM accepts connections but does not respond (hung, as on 2026-10-23)"
     except OSError as e:
@@ -497,19 +535,89 @@ def _run_outside(args, now: float, stamp: str, url: str | None) -> int:
     state = load_state(path)
     o = collect_outside(subprocess.run, urllib.request.urlopen, socket.create_connection, now, args.outside)
     if not o["gate_ok"]:
-        print(f"{stamp} office network not reachable; skipped")
+        print(f"{stamp} office network not reachable ({o.get('gate_error')}); skipped")
         return 0
     raw = evaluate_outside(o)
     problems = confirm(raw, set(state.get("seen", [])))
     messages, active = plan_messages(problems, state.get("active", {}), now)
-    for m in messages:
-        print(f"{stamp} {m}")
+    _print_run(stamp, messages, raw, problems)
     if args.dry_run:
         return 0
     if messages:
         notify_local(messages, subprocess.run)
         _deliver(url, card(messages, f"{socket.gethostname()} (outside the VM)"), stamp)
     save_state(path, {"last_run": now, "active": active, "seen": sorted(raw)})
+    return 0
+
+
+def _print_run(stamp: str, messages: list[str], raw: dict[str, str], problems: dict[str, str]) -> None:
+    for m in messages:
+        print(f"{stamp} {m}")
+    # Shown so a dry run (and the log) reveal a failing check before it alerts.
+    for key in sorted(set(raw) - set(problems)):
+        print(f"{stamp} (held back until it repeats on the next run) {raw[key]}")
+
+
+def _probe_arg(value: str) -> tuple[str, str]:
+    name, sep, url = value.partition("=")
+    if not (sep and name and url):
+        raise argparse.ArgumentTypeError(f"expected NAME=URL, got {value!r}")
+    return name, url
+
+
+def _failure_file(state_path: Path) -> Path:
+    return state_path.with_name(state_path.name + ".failed")
+
+
+def _report_failure(state_path: Path, error: Exception, now: float, stamp: str, host: str,
+                    url: str | None, dry_run: bool) -> int:
+    """A run that crashed is a blind watchdog: say so, once per REMIND_EVERY_S.
+    Its own small file, because the state file may be what broke the run."""
+    traceback.print_exc()
+    marker = _failure_file(state_path)
+    try:
+        alerted = float(marker.read_text())
+    except (OSError, ValueError):
+        alerted = None
+    if dry_run or (alerted is not None and now - alerted < REMIND_EVERY_S):
+        return 1
+    text = (f"⚠️ The watchdog run itself failed ({type(error).__name__}): it sees nothing until fixed. "
+            "Details: ~/.local/state/compliance-bot-watchdog.log")
+    if _deliver(url, card([text], host), stamp) == 0:
+        try:
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            marker.write_text(str(now))
+        except OSError:
+            pass
+    return 1
+
+
+def _run_vm(args, now: float, stamp: str, host: str, url: str | None, state_path: Path) -> int:
+    state = load_state(state_path)
+    probes = dict(args.probe)
+    since = state.get("last_run", now - FIRST_RUN_LOOKBACK_S)
+    facts = collect_facts(subprocess.run, urllib.request.urlopen, now, since, args.containers.split(","), probes)
+
+    if args.daily:
+        lines = summary(facts, state)
+        for line in lines:
+            print(f"{stamp} {line}")
+        return 0 if args.dry_run else _deliver(url, card(lines, host), stamp)
+
+    raw, baseline = evaluate(facts, state.get("baseline", {}))
+    problems = confirm(raw, set(state.get("seen", [])))
+    messages, active = plan_messages(problems, state.get("active", {}), now)
+    failure = _failure_file(state_path)
+    if failure.exists():
+        messages.append("✅ The watchdog runs again.")
+    _print_run(stamp, messages, raw, problems)
+    if args.dry_run:
+        return 0
+    if messages and _deliver(url, card(messages, host), stamp) != 0:
+        return 1  # state untouched: the next run sees the same problems and re-sends
+    save_state(state_path, {"last_run": now, "baseline": baseline, "active": active, "seen": sorted(raw)})
+    if failure.exists():
+        failure.unlink()
     return 0
 
 
@@ -520,7 +628,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--daily", action="store_true", help="send the status summary and exit")
     p.add_argument("--outside", metavar="USER@HOST", help="check the VM from another machine instead")
     p.add_argument("--containers", default=",".join(WATCHED), help="comma-separated container names")
-    p.add_argument("--probe", action="append", default=[], metavar="NAME=URL",
+    p.add_argument("--probe", action="append", default=[], type=_probe_arg, metavar="NAME=URL",
                    help="a backend URL that must answer (repeatable)")
     p.add_argument("--state", type=Path, default=None)
     args = p.parse_args(argv)
@@ -537,28 +645,10 @@ def main(argv: list[str] | None = None) -> int:
         return _run_outside(args, now, stamp, url)
 
     state_path = args.state or STATE_FILE
-    state = load_state(state_path)
-    probes = dict(item.split("=", 1) for item in args.probe)
-    since = state.get("last_run", now - FIRST_RUN_LOOKBACK_S)
-    facts = collect_facts(subprocess.run, urllib.request.urlopen, now, since, args.containers.split(","), probes)
-
-    if args.daily:
-        lines = summary(facts, state)
-        for line in lines:
-            print(f"{stamp} {line}")
-        return 0 if args.dry_run else _deliver(url, card(lines, host), stamp)
-
-    raw, baseline = evaluate(facts, state.get("baseline", {}))
-    problems = confirm(raw, set(state.get("seen", [])))
-    messages, active = plan_messages(problems, state.get("active", {}), now)
-    for m in messages:
-        print(f"{stamp} {m}")
-    if args.dry_run:
-        return 0
-    if messages and _deliver(url, card(messages, host), stamp) != 0:
-        return 1  # state untouched: the next run sees the same problems and re-sends
-    save_state(state_path, {"last_run": now, "baseline": baseline, "active": active, "seen": sorted(raw)})
-    return 0
+    try:
+        return _run_vm(args, now, stamp, host, url, state_path)
+    except Exception as e:  # anything unforeseen: report the blind spot instead of dying silently
+        return _report_failure(state_path, e, now, stamp, host, url, args.dry_run)
 
 
 if __name__ == "__main__":

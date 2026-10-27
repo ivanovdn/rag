@@ -617,7 +617,8 @@ scp <old-host>:<repo>/channels/teams/data/bot_state.json     ./channels/teams/da
 **How alerts behave:**
 - One card when a problem appears, a reminder every 4 h while it lasts, and one recovery when it clears.
 - Probes, Graph failures and everything seen from outside must appear on two runs in a row first.
-- A failed send is retried on the next run.
+- A failed send is retried on the next run. A run that crashes posts "the watchdog run itself failed" (once per 4 h) and "runs again" when it recovers.
+- Held-back problems are printed to the log with "(held back until it repeats on the next run)", so a `--dry-run` shows them too.
 - A deploy can produce one alert and its recovery; that is expected.
 - **The 07:05 UTC weekday summary is the proof it's alive:** no card on a weekday morning means something in the chain is broken.
 
@@ -646,7 +647,7 @@ cd ~/rag && git pull && python3 scripts/watchdog.py --test
 # 6. End-to-end on throwaway state: one "does not exist" card, then nothing (deduplicated), then a recovery
 python3 scripts/watchdog.py --containers rag-bot-1,watchdog-test-missing --state /tmp/wd-e2e.json; python3 scripts/watchdog.py --containers rag-bot-1,watchdog-test-missing --state /tmp/wd-e2e.json
 python3 scripts/watchdog.py --containers rag-bot-1 --state /tmp/wd-e2e.json; rm /tmp/wd-e2e.json
-# 7. Probes: a dry run prints nothing; then run it twice without --dry-run — a probe line on the second run means a wrong URL or path
+# 7. Probes: the dry run must print nothing — a "(held back …) <name> is not answering" line means that URL or path is wrong
 python3 scripts/watchdog.py --dry-run --probe ollama=<OLLAMA_REMOTE_URL>/api/version --probe qdrant=<QDRANT_REMOTE_URL>/readyz --probe reranker=<RERANKER_URL>/health
 # 8. Cron, keeping the existing lines (@reboot, legal-plugin's pg_dump)
 (crontab -l 2>/dev/null; echo '*/5 * * * * cd $HOME/rag && /usr/bin/python3 scripts/watchdog.py --probe ollama=<OLLAMA_REMOTE_URL>/api/version --probe qdrant=<QDRANT_REMOTE_URL>/readyz --probe reranker=<RERANKER_URL>/health >> $HOME/.local/state/compliance-bot-watchdog.log 2>&1'; echo '5 7 * * 1-5 cd $HOME/rag && /usr/bin/python3 scripts/watchdog.py --daily >> $HOME/.local/state/compliance-bot-watchdog.log 2>&1') | crontab - && crontab -l
@@ -660,17 +661,18 @@ docker compose -f docker-compose-remote.yml logs --since 2m bot | grep -E "Traci
 ```bash
 # 10. Copy the script and store the webhook URL (paste, Enter, Ctrl-D)
 cd ~/projects/compliance-bot && git checkout main && git pull && mkdir -p ~/.local/bin ~/.local/state ~/.config/compliance-bot && cp scripts/watchdog.py ~/.local/bin/compliance-bot-watchdog.py && install -m 600 /dev/null ~/.config/compliance-bot/watchdog-webhook-url && cat > ~/.config/compliance-bot/watchdog-webhook-url
-# 11. Dry run against the real VM: no problem lines, exit=0
+# 11. Dry run against the real VM, once the VM cron has run: no lines at all, exit=0 (a "held back" line names what is wrong)
 /usr/bin/python3 ~/.local/bin/compliance-bot-watchdog.py --outside sa.ivanov@172.20.1.10 --dry-run; echo "exit=$?"
 # 12. launchd every 5 min (the plist is written by plistlib, no heredoc), then load and start it
 /usr/bin/python3 -c "import plistlib, os; h = os.path.expanduser('~'); log = h + '/.local/state/compliance-bot-watchdog-outside.log'; plistlib.dump({'Label': 'com.compliance-bot.watchdog', 'ProgramArguments': ['/usr/bin/python3', h + '/.local/bin/compliance-bot-watchdog.py', '--outside', 'sa.ivanov@172.20.1.10'], 'StartInterval': 300, 'StandardOutPath': log, 'StandardErrorPath': log}, open(h + '/Library/LaunchAgents/com.compliance-bot.watchdog.plist', 'wb'))" && plutil -lint ~/Library/LaunchAgents/com.compliance-bot.watchdog.plist
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.compliance-bot.watchdog.plist && launchctl kickstart gui/$(id -u)/com.compliance-bot.watchdog
+#     While in the office: exit code 0, and the log must NOT say "office network not reachable" (see below)
 launchctl print gui/$(id -u)/com.compliance-bot.watchdog | grep -E 'last exit code'; cat ~/.local/state/compliance-bot-watchdog-outside.log
 # 13. End-to-end on throwaway state, with a non-existent VM: silent first run, then a notification + a card
 /usr/bin/python3 ~/.local/bin/compliance-bot-watchdog.py --outside sa.ivanov@172.20.1.250 --state /tmp/wdo.json; /usr/bin/python3 ~/.local/bin/compliance-bot-watchdog.py --outside sa.ivanov@172.20.1.250 --state /tmp/wdo.json; rm /tmp/wdo.json
 ```
 
-If SSH fails under launchd but worked in step 11, the key isn't available to background jobs: run `ssh-add --apple-use-keychain ~/.ssh/<key>` and kickstart again. **After updating the script on `main`, repeat the `cp` in step 10;** launchd runs the copy.
+If the launchd log says "office network not reachable" while you are in the office, macOS is blocking the background job from the local network (System Settings → Privacy & Security → Local Network): allow it, or the outside check is silently off. If SSH fails under launchd but worked in step 11, the key isn't available to background jobs: run `ssh-add --apple-use-keychain ~/.ssh/<key>` and kickstart again. **After updating the script on `main`, repeat the `cp` in step 10;** launchd runs the copy.
 
 ---
 

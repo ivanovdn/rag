@@ -260,9 +260,11 @@ class FakeRun:
         self.logs = logs or ok("")
         self.journal = journal or ok("")
         self.calls = []
+        self.kwargs = []
 
     def __call__(self, argv, **kwargs):
         self.calls.append(argv)
+        self.kwargs.append(kwargs)
         if argv[:2] == ["docker", "inspect"]:
             result = self.inspect[argv[-1]]
             if isinstance(result, Exception):
@@ -395,10 +397,11 @@ def test_collect_scans_the_bot_log(tmp_path):
         f"{stamp_of(NOW - 100)} [worker] Unavailable notice sent",
         f"{stamp_of(NOW - 90)} ERROR: AADSTS7000222 is terminal — retrying will not fix it. Rotate the secret.",
         f"{stamp_of(NOW - 80)} ERROR: rag-worker thread died; restarting it",
-    ] + [f"{stamp_of(NOW - 50)} Transient Graph failure (ReadTimeout for x); not retried"] * 3
+    ] + [f"{stamp_of(NOW - 50)} Transient Graph failure (ReadTimeout for x); not retried"] * 3 + [
+        f"{stamp_of(NOW - 40)} WARNING: chat list fetch incomplete (0 chat(s) retrieved); processing them"] * 2
     run = FakeRun({"rag-bot-1": inspected()}, logs=ok("\n".join(lines) + "\n"))
     facts = collect(run, tmp_path)
-    assert facts["logs"] == {"tracing_off": True, "auth": 1, "unavailable": 1, "worker_died": 1, "graph": 3}
+    assert facts["logs"] == {"tracing_off": True, "auth": 1, "unavailable": 1, "worker_died": 1, "graph": 2}
     logs_call = [c for c in run.calls if c[:2] == ["docker", "logs"]][0]
     assert "--timestamps" in logs_call
 
@@ -709,3 +712,79 @@ def test_outside_keeps_its_state_even_if_the_webhook_fails(outside_env, monkeypa
     run_outside(outside_env)
     assert len(outside_env["notified"]) == 1
     assert "outside:phoenix" in json.loads(outside_env["state"].read_text())["active"]
+
+
+# --- final review fixes ---------------------------------------------------------
+
+def test_a_graph_outage_in_idle_hours_crosses_the_threshold():
+    """Outside business hours the bot polls every 30 s and a timeout adds 10 s:
+    an outage leaves one failed poll per ~40 s, ~7 per 5-minute run."""
+    assert wd.GRAPH_FAILS_PER_RUN <= 300 // 40
+    assert wd.LOG_GRAPH == "WARNING: chat list fetch incomplete"
+
+
+def test_an_unexpected_error_alerts_once_and_then_recovers(env, monkeypatch, capsys):
+    def broken(*args, **kwargs):
+        raise KeyError("Status")
+
+    monkeypatch.setattr(wd, "collect_facts", broken)
+    assert run_main(env) == 1
+    (url, payload), = env["sent"]
+    text = json.dumps(payload, ensure_ascii=False)
+    assert "watchdog run itself failed" in text and "KeyError" in text
+    assert run_main(env) == 1
+    assert len(env["sent"]) == 1                      # not repeated every 5 minutes
+    monkeypatch.setattr(wd, "collect_facts", lambda *a, **k: env["box"]["facts"])
+    assert run_main(env) == 0
+    assert "runs again" in json.dumps(env["sent"][-1][1], ensure_ascii=False)
+    assert run_main(env) == 0
+    assert len(env["sent"]) == 2                      # the recovery is sent once
+    assert "SECRET-SIG" not in "".join(capsys.readouterr())
+
+
+def test_collect_survives_garbled_docker_inspect(tmp_path):
+    facts = collect(FakeRun({"rag-bot-1": ok("garbage\n")}), tmp_path)
+    assert "rag-bot-1" in facts["docker_error"]
+
+
+def test_subprocess_output_is_decoded_leniently(tmp_path):
+    """Undecodable bytes in a log (this host corrupted memory) must not crash the run."""
+    run = FakeRun({"rag-bot-1": inspected()})
+    collect(run, tmp_path)
+    assert all(kw.get("errors") == "replace" for kw in run.kwargs)
+
+
+@pytest.mark.parametrize("content", ["[]", "null", json.dumps(
+    {"last_run": NOW - 300, "baseline": BASELINE, "seen": [],
+     "active": {"disk": {"sinse": NOW - 600, "alerted": NOW - 600, "text": "x"}}})])
+def test_a_valid_json_state_of_the_wrong_shape_starts_fresh(env, content):
+    env["state"].write_text(content)
+    assert run_main(env) == 0
+    assert json.loads(env["state"].read_text())["last_run"] == NOW
+
+
+def test_a_refused_gate_still_counts_as_on_the_network():
+    """Ollama down on the GPU host refuses the port; the network is still there."""
+    def refused(address, timeout):
+        raise ConnectionRefusedError("refused")
+
+    o = outside(runs(subprocess.TimeoutExpired(["ssh"], 45)), connect=refused)
+    assert o["gate_ok"] is True
+    assert "outside:ssh" in wd.evaluate_outside(o)
+
+
+def test_dry_run_shows_problems_held_back_for_a_second_run(env, capsys):
+    env["box"]["facts"] = make_facts(probes={"ollama": "TimeoutError: timed out"})
+    assert run_main(env, "--dry-run") == 0
+    assert "ollama is not answering" in capsys.readouterr().out
+
+
+def test_outside_dry_run_shows_problems_held_back(outside_env, capsys):
+    outside_env["o"] = outside_facts(ssh_error="SSH failed: Permission denied (publickey)")
+    assert wd.main(["--outside", TARGET, "--state", str(outside_env["state"]), "--dry-run"]) == 0
+    assert "Permission denied" in capsys.readouterr().out
+
+
+def test_a_malformed_probe_flag_is_rejected():
+    with pytest.raises(SystemExit):
+        wd.main(["--probe", "no-equals-sign", "--dry-run"])
