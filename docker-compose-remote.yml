@@ -42,6 +42,10 @@ services:
       phoenix:
         condition: service_healthy
     restart: unless-stopped
+    # Capped 2026-10-26: measured ~807 MiB in use on a 7.2 GiB VM shared with
+    # legal-plugin. A leak now gets this container OOM-killed and restarted (the
+    # watchdog reports the restart) instead of starving the whole VM.
+    mem_limit: 2g
 
   phoenix:
     image: arizephoenix/phoenix:latest
@@ -58,6 +62,9 @@ services:
       retries: 5
       start_period: 15s
     restart: unless-stopped
+    # Capped 2026-10-26: measured ~524 MiB; it grows with stored traces. Same
+    # reasoning as the bot's cap above.
+    mem_limit: 2g
 
 volumes:
   phoenix_data:

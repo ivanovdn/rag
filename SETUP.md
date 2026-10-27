@@ -600,6 +600,78 @@ scp <old-host>:<repo>/channels/teams/data/bot_state.json     ./channels/teams/da
 
 **Backstop if you don't copy state:** `_load_state` clamps a stale `last_check` on startup — if it is older than `TEAMS_MAX_STATE_AGE_MINUTES` (default 60) it resets to `now − TEAMS_INITIAL_LOOKBACK_MINUTES` (default 5 min). That caps the worst case at re-answering the **last 5 minutes** of messages instead of the whole backlog. To re-answer *nothing* without copying state: either wait >5 min (no new messages) before starting, or set `TEAMS_INITIAL_LOOKBACK_MINUTES=0` for the handoff (answers only messages that arrive after startup).
 
+### Watchdog alert
+
+`scripts/watchdog.py` posts to a Teams chat when the bot's VM goes wrong, and again when it recovers. It was built after 2026-10-21..23, when ten kernel panics on the host, an 8-hour crash loop and a silent hang were each found by a person hours later. It uses only the standard library, so it runs on the VM's bare `python3` and on macOS's `/usr/bin/python3`. **It only reads; it never restarts, stops or prunes anything.**
+
+**What it watches** (the problem key is in brackets):
+- **On the VM, every 5 min from cron:**
+  - containers `rag-bot-1` and `rag-phoenix-1`: restarted, down, unhealthy, missing (`restarts:`, `down:`, `unhealthy:`, `missing:`), or Docker itself not answering (`docker`);
+  - the bot's poll heartbeat, the mtime of `bot_state.json`, older than 10 min (`heartbeat`);
+  - the bot's log: tracing failed to start (`tracing-off`), Teams sign-in failing (`teams-auth`), users got "service temporarily unavailable" (`event:unavailable`), the answer worker died (`event:worker`), Teams unreachable on most polls (`graph`);
+  - the backends on the GPU host, through `--probe` (`probe:<name>`);
+  - a reboot (`event:reboot`) and a new folder in `/var/crash`, which kdump leaves after every kernel panic (`event:crash`);
+  - process crashes in the kernel log, if it is readable (`host-faults`); disk at least 90% full (`disk`); under 10% memory available (`memory`).
+- **From the laptop, every 5 min from launchd (`--outside`):** the VM doesn't answer SSH or hangs (`outside:ssh`), the VM's watchdog hasn't completed a run for 15 min (`outside:watchdog`), the bot stopped polling (`outside:heartbeat`), Phoenix doesn't answer (`outside:phoenix`). If the laptop can't reach the GPU host either, it's off the office network and the run is skipped silently.
+
+**How alerts behave:**
+- One card when a problem appears, a reminder every 4 h while it lasts, and one recovery when it clears.
+- Probes, Graph failures and everything seen from outside must appear on two runs in a row first.
+- A failed send is retried on the next run.
+- A deploy can produce one alert and its recovery; that is expected.
+- **The 07:05 UTC weekday summary is the proof it's alive:** no card on a weekday morning means something in the chain is broken.
+
+**Where things live:**
+
+| | VM | Laptop |
+|---|---|---|
+| Webhook URL (a secret, mode 600) | `~/.config/compliance-bot/watchdog-webhook-url` | the same path |
+| State | `~/.local/state/compliance-bot-watchdog.json` | `~/.local/state/compliance-bot-watchdog-outside.json` |
+| Log | `~/.local/state/compliance-bot-watchdog.log` | `~/.local/state/compliance-bot-watchdog-outside.log` |
+| Schedule | crontab | `~/Library/LaunchAgents/com.compliance-bot.watchdog.plist` |
+
+**Install on the VM** (`~/rag`), one command at a time:
+
+```bash
+# 1. Pre-check: Python 3.8+, your groups, /var/crash listable, the three probe targets
+python3 --version; id -nG; ls /var/crash | head -3; grep -E '^(OLLAMA_REMOTE_URL|QDRANT_REMOTE_URL|RERANKER_URL)=' ~/rag/.env
+# 2. Optional, a change to the shared VM: let the watchdog read the kernel log
+#    (only if `id -nG` shows neither adm nor systemd-journal; takes effect after re-login / cron restart)
+sudo usermod -aG systemd-journal $USER
+# 3. In Teams: Workflows → "Post to a chat when a webhook request is received" → pick the chat → copy the URL
+# 4. Store the URL (paste it, Enter, Ctrl-D), so it never lands in shell history
+mkdir -p ~/.config/compliance-bot ~/.local/state && install -m 600 /dev/null ~/.config/compliance-bot/watchdog-webhook-url && cat > ~/.config/compliance-bot/watchdog-webhook-url
+# 5. A test card
+cd ~/rag && git pull && python3 scripts/watchdog.py --test
+# 6. End-to-end on throwaway state: one "does not exist" card, then nothing (deduplicated), then a recovery
+python3 scripts/watchdog.py --containers rag-bot-1,watchdog-test-missing --state /tmp/wd-e2e.json; python3 scripts/watchdog.py --containers rag-bot-1,watchdog-test-missing --state /tmp/wd-e2e.json
+python3 scripts/watchdog.py --containers rag-bot-1 --state /tmp/wd-e2e.json; rm /tmp/wd-e2e.json
+# 7. Probes: a dry run prints nothing; then run it twice without --dry-run — a probe line on the second run means a wrong URL or path
+python3 scripts/watchdog.py --dry-run --probe ollama=<OLLAMA_REMOTE_URL>/api/version --probe qdrant=<QDRANT_REMOTE_URL>/readyz --probe reranker=<RERANKER_URL>/health
+# 8. Cron, keeping the existing lines (@reboot, legal-plugin's pg_dump)
+(crontab -l 2>/dev/null; echo '*/5 * * * * cd $HOME/rag && /usr/bin/python3 scripts/watchdog.py --probe ollama=<OLLAMA_REMOTE_URL>/api/version --probe qdrant=<QDRANT_REMOTE_URL>/readyz --probe reranker=<RERANKER_URL>/health >> $HOME/.local/state/compliance-bot-watchdog.log 2>&1'; echo '5 7 * * 1-5 cd $HOME/rag && /usr/bin/python3 scripts/watchdog.py --daily >> $HOME/.local/state/compliance-bot-watchdog.log 2>&1') | crontab - && crontab -l
+# 9. Apply the 2g memory caps (recreates the two containers, no build); both must print 2147483648
+docker compose -f docker-compose-remote.yml up -d && docker inspect -f '{{.Name}} {{.HostConfig.Memory}}' rag-bot-1 rag-phoenix-1
+docker compose -f docker-compose-remote.yml logs --since 2m bot | grep -E "Tracing Details|Failed to initialize|Build:"
+```
+
+**Install on the laptop.** The copy lives outside the repo, so a branch checkout can never remove it from under launchd:
+
+```bash
+# 10. Copy the script and store the webhook URL (paste, Enter, Ctrl-D)
+cd ~/projects/compliance-bot && git checkout main && git pull && mkdir -p ~/.local/bin ~/.local/state ~/.config/compliance-bot && cp scripts/watchdog.py ~/.local/bin/compliance-bot-watchdog.py && install -m 600 /dev/null ~/.config/compliance-bot/watchdog-webhook-url && cat > ~/.config/compliance-bot/watchdog-webhook-url
+# 11. Dry run against the real VM: no problem lines, exit=0
+/usr/bin/python3 ~/.local/bin/compliance-bot-watchdog.py --outside sa.ivanov@172.20.1.10 --dry-run; echo "exit=$?"
+# 12. launchd every 5 min (the plist is written by plistlib, no heredoc), then load and start it
+/usr/bin/python3 -c "import plistlib, os; h = os.path.expanduser('~'); log = h + '/.local/state/compliance-bot-watchdog-outside.log'; plistlib.dump({'Label': 'com.compliance-bot.watchdog', 'ProgramArguments': ['/usr/bin/python3', h + '/.local/bin/compliance-bot-watchdog.py', '--outside', 'sa.ivanov@172.20.1.10'], 'StartInterval': 300, 'StandardOutPath': log, 'StandardErrorPath': log}, open(h + '/Library/LaunchAgents/com.compliance-bot.watchdog.plist', 'wb'))" && plutil -lint ~/Library/LaunchAgents/com.compliance-bot.watchdog.plist
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.compliance-bot.watchdog.plist && launchctl kickstart gui/$(id -u)/com.compliance-bot.watchdog
+launchctl print gui/$(id -u)/com.compliance-bot.watchdog | grep -E 'last exit code'; cat ~/.local/state/compliance-bot-watchdog-outside.log
+# 13. End-to-end on throwaway state, with a non-existent VM: silent first run, then a notification + a card
+/usr/bin/python3 ~/.local/bin/compliance-bot-watchdog.py --outside sa.ivanov@172.20.1.250 --state /tmp/wdo.json; /usr/bin/python3 ~/.local/bin/compliance-bot-watchdog.py --outside sa.ivanov@172.20.1.250 --state /tmp/wdo.json; rm /tmp/wdo.json
+```
+
+If SSH fails under launchd but worked in step 11, the key isn't available to background jobs: run `ssh-add --apple-use-keychain ~/.ssh/<key>` and kickstart again. **After updating the script on `main`, repeat the `cp` in step 10;** launchd runs the copy.
+
 ---
 
 ## Quick-Start (All Steps Combined)

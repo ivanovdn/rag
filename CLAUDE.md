@@ -49,7 +49,7 @@ rag/
   run_identity.py    # content hashes of prompt + agent-input layout, LLM digest — shared by eval metadata and prod spans
 channels/teams/      # bot.py (poll→queue→1 worker; RAG+feedback), auth.py, renderer.py, feedback.py, utils.py
 eval/                # evaluators.py, agent_wrapper.py, run_experiment.py
-scripts/             # ingest_all, test_query, run_eval, make_dataset, start_*.sh
+scripts/             # ingest_all, test_query, run_eval, make_dataset, start_*.sh, watchdog (VM cron + laptop --outside → Teams webhook)
 tests/               # unit/ (pure-logic) + load/ (offline 30-chat poll-loop soak) + docs/ (corpus parsing) + live/ (live-LLM accuracy); docs+live auto-skip; see SETUP.md Testing
 # stubs / not implemented: notification/ db/ frontend/ (empty React scaffold), notebooks/ (gitignored)
 ```
