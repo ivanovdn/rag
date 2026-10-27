@@ -562,3 +562,150 @@ def test_the_log_lines_it_watches_still_exist_in_the_bot():
                      for p in ("channels/teams/bot.py", "channels/teams/auth.py", "rag/observability.py"))
     for needle in (wd.LOG_TRACING_OFF, *wd.LOG_AUTH, wd.LOG_UNAVAILABLE, wd.LOG_WORKER_DIED, wd.LOG_GRAPH):
         assert needle in source, needle
+
+
+# --- outside mode -------------------------------------------------------------
+
+TARGET = "sa.ivanov@172.20.1.10"
+
+
+class FakeSocket:
+    def close(self):
+        pass
+
+
+def connect_ok(address, timeout):
+    return FakeSocket()
+
+
+def connect_down(address, timeout):
+    raise OSError("no route to host")
+
+
+def runs(result):
+    def run(argv, **kwargs):
+        run.argv = argv
+        if isinstance(result, Exception):
+            raise result
+        return result
+    return run
+
+
+def stat_lines(watchdog_age=60, heartbeat_age=10):
+    return ok(f"{wd.REMOTE_WATCHDOG_STATE} {int(NOW - watchdog_age)}\n"
+              f"{wd.REMOTE_HEARTBEAT} {int(NOW - heartbeat_age)}\n")
+
+
+def outside(run, opener=None, connect=connect_ok):
+    return wd.collect_outside(run, opener or fake_opener(), connect, NOW, TARGET)
+
+
+def test_off_the_office_network_reports_nothing():
+    o = outside(runs(stat_lines()), connect=connect_down)
+    assert o["gate_ok"] is False
+    assert wd.evaluate_outside(o) == {}
+
+
+def test_a_healthy_vm_seen_from_outside_has_no_problems():
+    o = outside(runs(stat_lines()))
+    assert o["watchdog_mtime"] == int(NOW - 60)
+    assert wd.evaluate_outside(o) == {}
+
+
+def test_a_hung_vm_is_reported():
+    """2026-10-23: SSH authenticated, then never opened a shell."""
+    o = outside(runs(subprocess.TimeoutExpired(["ssh"], 45)))
+    assert "hung" in wd.evaluate_outside(o)["outside:ssh"]
+
+
+def test_an_unreachable_vm_is_reported():
+    o = outside(runs(failed("ssh: connect to host 172.20.1.10 port 22: Operation timed out", code=255)))
+    assert "Operation timed out" in wd.evaluate_outside(o)["outside:ssh"]
+
+
+def test_a_stopped_vm_watchdog_is_reported():
+    """Cron stopped, the VM is struggling, or its alerts cannot be sent: its state stops updating."""
+    problems = wd.evaluate_outside(outside(runs(stat_lines(watchdog_age=1800))))
+    assert "outside:watchdog" in problems
+
+
+def test_a_bot_that_stopped_polling_is_reported_from_outside():
+    problems = wd.evaluate_outside(outside(runs(stat_lines(heartbeat_age=1800))))
+    assert "outside:heartbeat" in problems
+
+
+def test_phoenix_down_is_reported_from_outside():
+    o = outside(runs(stat_lines()), opener=fake_opener(error=urllib.error.URLError("refused")))
+    assert "outside:phoenix" in wd.evaluate_outside(o)
+
+
+def test_ssh_runs_in_batch_mode_with_keepalives():
+    run = runs(stat_lines())
+    outside(run)
+    assert "BatchMode=yes" in run.argv
+    assert "ServerAliveInterval=5" in run.argv
+    assert TARGET in run.argv
+
+
+def test_notify_local_uses_osascript_on_macos():
+    calls = []
+    wd.notify_local(['⚠️ the VM "x" is down'], lambda argv, **kw: calls.append(argv), platform="darwin")
+    (argv,) = calls
+    assert argv[:2] == ["osascript", "-e"]
+    assert "compliance-bot watchdog" in argv[2]
+    assert '\\"x\\"' in argv[2]
+
+
+def test_notify_local_does_nothing_elsewhere():
+    calls = []
+    wd.notify_local(["x"], lambda argv, **kw: calls.append(argv), platform="linux")
+    assert calls == []
+
+
+def outside_facts(**kw):
+    o = {"now": NOW, "gate_ok": True, "ssh_error": None, "watchdog_mtime": NOW - 60,
+         "heartbeat_mtime": NOW - 10, "phoenix_error": None}
+    o.update(kw)
+    return o
+
+
+@pytest.fixture
+def outside_env(env, monkeypatch):
+    box = {"o": outside_facts(), "notified": []}
+    monkeypatch.setattr(wd, "collect_outside", lambda *a, **k: box["o"])
+    monkeypatch.setattr(wd, "notify_local", lambda messages, run: box["notified"].append(messages))
+    box["state"] = env["tmp"] / "outside.json"
+    box["sent"] = env["sent"]
+    return box
+
+
+def run_outside(box):
+    return wd.main(["--outside", TARGET, "--state", str(box["state"])])
+
+
+def test_outside_alerts_only_on_the_second_failed_run(outside_env):
+    outside_env["o"] = outside_facts(ssh_error="SSH timed out")
+    assert run_outside(outside_env) == 0
+    assert outside_env["sent"] == [] and outside_env["notified"] == []
+    assert run_outside(outside_env) == 0
+    assert len(outside_env["sent"]) == 1
+    assert len(outside_env["notified"]) == 1
+
+
+def test_outside_off_network_skips_and_saves_nothing(outside_env):
+    outside_env["o"] = outside_facts(gate_ok=False)
+    assert run_outside(outside_env) == 0
+    assert not outside_env["state"].exists()
+
+
+def test_outside_keeps_its_state_even_if_the_webhook_fails(outside_env, monkeypatch):
+    """The macOS notification already told the person; re-sending would repeat it every run."""
+    def boom(url, payload):
+        raise urllib.error.URLError("offline")
+
+    monkeypatch.setattr(wd, "send", boom)
+    outside_env["o"] = outside_facts(phoenix_error="URLError: refused")
+    run_outside(outside_env)
+    run_outside(outside_env)
+    assert len(outside_env["notified"]) == 1
+    assert "outside:phoenix" in json.loads(outside_env["state"].read_text())["active"]

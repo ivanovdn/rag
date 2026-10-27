@@ -59,6 +59,13 @@ STATE_FILE = Path.home() / ".local/state/compliance-bot-watchdog.json"
 WEBHOOK_FILE = Path.home() / ".config/compliance-bot/watchdog-webhook-url"
 FAULT_PATTERNS = ("traps:", "segfault", "general protection")
 UNREADABLE_JOURNAL_HINT = "not seeing messages from other users"
+OUTSIDE_STATE_FILE = Path.home() / ".local/state/compliance-bot-watchdog-outside.json"
+# The GPU host: if the laptop cannot reach it either, the laptop is off the
+# office network, and "the VM is unreachable" would be a lie.
+GATE = ("172.20.0.22", 11434)
+# Relative to the SSH user's home on the VM.
+REMOTE_WATCHDOG_STATE = ".local/state/compliance-bot-watchdog.json"
+REMOTE_HEARTBEAT = "rag/channels/teams/data/bot_state.json"
 
 
 def _ago(seconds: float) -> str:
@@ -415,11 +422,103 @@ def _webhook_url() -> str | None:
         return None
 
 
+def collect_outside(run, opener, connect, now: float, target: str, gate=GATE) -> dict:
+    """From another machine: does the VM answer SSH, has its watchdog completed a
+    run lately, is the bot polling, does Phoenix answer. Reads two mtimes; changes nothing."""
+    o: dict = {"now": now, "gate_ok": True, "ssh_error": None, "watchdog_mtime": None,
+               "heartbeat_mtime": None, "phoenix_error": None}
+    try:
+        connect(gate, timeout=5).close()
+    except OSError:
+        o["gate_ok"] = False
+        return o
+    cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=5",
+           "-o", "ServerAliveCountMax=2", target, f"stat -c '%n %Y' {REMOTE_WATCHDOG_STATE} {REMOTE_HEARTBEAT}"]
+    try:
+        r = run(cmd, capture_output=True, text=True, timeout=45)
+    except subprocess.TimeoutExpired:
+        o["ssh_error"] = "SSH timed out: the VM accepts connections but does not respond (hung, as on 2026-10-23)"
+    except OSError as e:
+        o["ssh_error"] = f"ssh could not run ({type(e).__name__})"
+    else:
+        if r.returncode == 255:
+            o["ssh_error"] = "SSH failed: " + (r.stderr.strip().splitlines() or ["no detail"])[-1]
+        for line in r.stdout.splitlines():
+            name, _, mtime = line.rpartition(" ")
+            if name == REMOTE_WATCHDOG_STATE:
+                o["watchdog_mtime"] = float(mtime)
+            elif name == REMOTE_HEARTBEAT:
+                o["heartbeat_mtime"] = float(mtime)
+    o["phoenix_error"] = _probe(opener, f"http://{target.rpartition('@')[2]}:6006/healthz")
+    return o
+
+
+def evaluate_outside(o: dict) -> dict[str, str]:
+    if not o["gate_ok"]:
+        return {}
+    problems: dict[str, str] = {}
+    now = o["now"]
+    if o["ssh_error"]:
+        problems["outside:ssh"] = f"the VM does not answer over SSH: {o['ssh_error']}"
+    else:
+        w = o["watchdog_mtime"]
+        if w is None or now - w > WATCHDOG_MAX_AGE_S:
+            last = "never" if w is None else f"{_ago(now - w)} ago"
+            problems["outside:watchdog"] = (
+                f"the watchdog on the VM has not completed a run for over {WATCHDOG_MAX_AGE_S // 60} min "
+                f"(last: {last}): cron stopped, the VM is struggling, or its alerts cannot be sent"
+            )
+        h = o["heartbeat_mtime"]
+        if h is None or now - h > HEARTBEAT_MAX_AGE_S:
+            last = "never" if h is None else f"{_ago(now - h)} ago"
+            problems["outside:heartbeat"] = (
+                f"the bot has not finished a Teams poll for over {HEARTBEAT_MAX_AGE_S // 60} min (last: {last})"
+            )
+    if o["phoenix_error"]:
+        problems["outside:phoenix"] = f"Phoenix on the VM does not answer ({o['phoenix_error']})"
+    return problems
+
+
+def notify_local(messages: list[str], run, platform: str = sys.platform) -> None:
+    """A macOS notification, so an alert reaches the person even when Teams or
+    the webhook is the thing that is down."""
+    if platform != "darwin":
+        return
+    text = " / ".join(messages)[:400]
+    script = f'display notification {json.dumps(text, ensure_ascii=False)} with title "compliance-bot watchdog"'
+    try:
+        run(["osascript", "-e", script], capture_output=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def _run_outside(args, now: float, stamp: str, url: str | None) -> int:
+    path = args.state or OUTSIDE_STATE_FILE
+    state = load_state(path)
+    o = collect_outside(subprocess.run, urllib.request.urlopen, socket.create_connection, now, args.outside)
+    if not o["gate_ok"]:
+        print(f"{stamp} office network not reachable; skipped")
+        return 0
+    raw = evaluate_outside(o)
+    problems = confirm(raw, set(state.get("seen", [])))
+    messages, active = plan_messages(problems, state.get("active", {}), now)
+    for m in messages:
+        print(f"{stamp} {m}")
+    if args.dry_run:
+        return 0
+    if messages:
+        notify_local(messages, subprocess.run)
+        _deliver(url, card(messages, f"{socket.gethostname()} (outside the VM)"), stamp)
+    save_state(path, {"last_run": now, "active": active, "seen": sorted(raw)})
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("--dry-run", action="store_true", help="print the messages; send and save nothing")
     p.add_argument("--test", action="store_true", help="send one test message and exit")
     p.add_argument("--daily", action="store_true", help="send the status summary and exit")
+    p.add_argument("--outside", metavar="USER@HOST", help="check the VM from another machine instead")
     p.add_argument("--containers", default=",".join(WATCHED), help="comma-separated container names")
     p.add_argument("--probe", action="append", default=[], metavar="NAME=URL",
                    help="a backend URL that must answer (repeatable)")
@@ -433,6 +532,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.test:
         return _deliver(url, card(["✅ Test message: the watchdog can reach this chat."], host), stamp)
+
+    if args.outside:
+        return _run_outside(args, now, stamp, url)
 
     state_path = args.state or STATE_FILE
     state = load_state(state_path)
