@@ -56,6 +56,11 @@ class Settings(BaseSettings):
     # crash-avoidance value, not a performance knob: do not raise it without
     # re-measuring against that spec.
     ollama_num_ctx: int = 4096
+    # Cap on reply tokens (Ollama num_predict). The prompt and the reply share
+    # num_ctx, so the largest prompt plus this must fit inside it --
+    # rag.agent.request_budget_ok, checked in the startup banner. 1024 cut off 4
+    # broad answers in November (plan docs/superpowers/plans/2026-12-04-cut-off-and-tracing.md).
+    ollama_num_predict: int = 1024
 
     # LLM backend
     llm_backend: str = "ollama"  # "ollama" or "openai-compatible"

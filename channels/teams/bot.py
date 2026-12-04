@@ -15,7 +15,7 @@ import requests
 
 from config import settings
 from rag.model_digest import ollama_model_digest
-from channels.teams.utils import safe_get_nested, strip_html
+from channels.teams.utils import html_to_text, safe_get_nested, strip_html
 from channels.teams.renderer import (
     ACK_HTML,
     RATING_PROMPT_HTML,
@@ -209,6 +209,15 @@ def _startup_identity() -> tuple[list[str], str]:
         )
         return lines, ""
 
+    from rag.agent import request_budget_ok  # deferred: observability-first, like _answer's
+
+    if not request_budget_ok(settings.ollama_num_ctx, settings.ollama_num_predict):
+        lines.append(
+            f"WARNING: OLLAMA_NUM_PREDICT={settings.ollama_num_predict} does not fit beside the "
+            f"largest observed prompt in OLLAMA_NUM_CTX={settings.ollama_num_ctx}; long prompts "
+            "will be trimmed by Ollama"
+        )
+
     url = settings.active_ollama_url
     expected = settings.llm_model_digest.strip().lower()
     try:
@@ -241,6 +250,35 @@ def _startup_identity() -> tuple[list[str], str]:
 
 def _identity_lines() -> list[str]:
     return _startup_identity()[0]
+
+
+# Outcomes where the user did not get what the bot is for: an outage, an answer
+# that could not be read, or one that cited nothing. A model's own escalation is
+# not here -- that is the bot working as designed.
+_FAILED_OUTCOMES = frozenset({"unavailable", "escalated_parse_failure", "escalated_ungrounded", "error"})
+
+
+def _finish_request_span(span, meta: dict, outcome: str, html: str, delivered: bool) -> None:
+    """Fill the root span's Phoenix columns: output, metadata, status.
+
+    output is the reply as the user read it, without the rating prompt appended
+    to it. Called after the send, so `delivered` is known. Never called on an
+    exception: start_as_current_span marks those ERROR itself, and an OK set
+    here first would make that ERROR a no-op (OTel treats OK as final).
+    """
+    # Deferred: observability-first, like _answer's imports.
+    from openinference.semconv.trace import OpenInferenceMimeTypeValues, SpanAttributes
+    from opentelemetry.trace import Status, StatusCode
+
+    span.set_attribute(SpanAttributes.OUTPUT_VALUE, html_to_text(html))
+    span.set_attribute(SpanAttributes.OUTPUT_MIME_TYPE, OpenInferenceMimeTypeValues.TEXT.value)
+    span.set_attribute(SpanAttributes.METADATA, json.dumps({**meta, "outcome": outcome, "delivered": delivered}))
+    if not delivered:
+        span.set_status(Status(StatusCode.ERROR, "reply not delivered"))
+    elif outcome in _FAILED_OUTCOMES:
+        span.set_status(Status(StatusCode.ERROR, outcome))
+    else:
+        span.set_status(Status(StatusCode.OK))
 
 
 class TeamsBot:
@@ -760,6 +798,7 @@ class TeamsBot:
         The digest is the one read at startup -- the banner says so if it moved.
         """
         from rag.run_identity import (  # deferred: observability-first
+            llm_options_identity,
             prompt_identity,
             reranker_identity,
             rewrite_identity,
@@ -772,11 +811,22 @@ class TeamsBot:
             "identity.router_prompt_sha12": router_prompt_sha12(),
             **{f"identity.{k}": v for k, v in prompt_identity().items()},
             **{f"identity.{k}": v for k, v in rewrite_identity().items()},
+            **{f"identity.{k}": v for k, v in llm_options_identity().items()},
             **{f"identity.{k}": v for k, v in reranker_identity().items()},
             "identity.reranker_doc_header": (
                 str(settings.reranker_doc_header).lower() if settings.reranker_enabled else ""
             ),
         }
+
+    def _reply(self, span, meta, chat_id, outcome, html, log, retry=False):
+        """Send one of _answer's fixed replies (no rating prompt) and close the
+        root span with it. `log` is the "[worker] ..." success line."""
+        span.set_attribute("compliance_request.outcome", outcome)
+        sent = bool(self._send_message(chat_id, html, retry=retry))
+        _finish_request_span(span, meta, outcome, html, sent)
+        if sent:
+            print(f"[worker] {log}")
+        return sent
 
     def _answer(self, chat_id, text, sender_name="Unknown", queued_at=None):
         """Worker thread: route, run RAG, reply. Never called from the poll loop.
@@ -789,7 +839,7 @@ class TeamsBot:
         # LlamaIndex loads, so this module never imports anything observability-adjacent
         # at module level — same reasoning as the deferred imports below and in _run_rag.
         from rag.observability import get_tracer
-        from openinference.semconv.trace import OpenInferenceSpanKindValues, SpanAttributes
+        from openinference.semconv.trace import OpenInferenceMimeTypeValues, OpenInferenceSpanKindValues, SpanAttributes
 
         tracer = get_tracer()
         # What the user actually waited before any work started. This span measures
@@ -798,6 +848,7 @@ class TeamsBot:
         # someone at depth 5 waiting ~35s while their span honestly reported ~7s.
         # Sort traces by this to find who had a bad time; span duration alone hides it.
         queue_wait_ms = round((time.monotonic() - queued_at) * 1000) if queued_at is not None else 0
+        meta = {"queue_wait_ms": queue_wait_ms, "build": settings.git_commit}
         # One root span for the whole request, opened before the router call and made
         # "current" (start_as_current_span attaches it) so every span started
         # underneath it — the router's own classification span, and, via _run_rag,
@@ -810,9 +861,16 @@ class TeamsBot:
             attributes={
                 SpanAttributes.OPENINFERENCE_SPAN_KIND: OpenInferenceSpanKindValues.CHAIN.value,
                 # Full message text recorded deliberately, matching record_classification's
-                # audit convention for this compliance bot. Never chat id or sender name —
-                # those identify a person and the span does not need them.
+                # audit convention for this compliance bot. input.value is the same text
+                # under the name Phoenix shows as the trace's input.
                 "compliance_request.question": text,
+                SpanAttributes.INPUT_VALUE: text,
+                SpanAttributes.INPUT_MIME_TYPE: OpenInferenceMimeTypeValues.TEXT.value,
+                # Who asked, by the owner's decision of 2026-12-04: the same display
+                # names are already in feedback.jsonl, and Phoenix runs on the company
+                # network. session.id groups one chat's questions in the Sessions view.
+                SpanAttributes.SESSION_ID: chat_id,
+                SpanAttributes.USER_ID: sender_name,
                 "compliance_request.queue_wait_ms": queue_wait_ms,
                 **self._identity_attributes(),
             },
@@ -830,6 +888,8 @@ class TeamsBot:
                     fallback=(category != decision.category or decision.fallback),
                     message=text,
                 )
+                meta["router_category"] = category.value
+                meta["router_confidence"] = decision.confidence
 
                 # These three report their send like every other path out of _answer, so a
                 # failed delivery reaches the worker's ERROR log instead of being silent.
@@ -839,34 +899,19 @@ class TeamsBot:
                 # first message during onboarding — was indistinguishable in the log from
                 # a dropped one. Same "[worker] ... sent" shape as the two below.
                 if category == Category.GREETING:
-                    span.set_attribute("compliance_request.outcome", "greeting")
-                    sent = self._send_message(chat_id, WELCOME_HTML)
-                    if sent:
-                        print("[worker] Greeting reply sent")
-                    return bool(sent)
+                    return self._reply(span, meta, chat_id, "greeting", WELCOME_HTML, "Greeting reply sent")
                 if category == Category.OUT_OF_SCOPE:
-                    span.set_attribute("compliance_request.outcome", "out_of_scope")
-                    sent = self._send_message(chat_id, render_out_of_scope())
-                    if sent:
-                        print("[worker] Out-of-scope reply sent")
-                    return bool(sent)
+                    return self._reply(span, meta, chat_id, "out_of_scope", render_out_of_scope(), "Out-of-scope reply sent")
                 if category == Category.UNINTELLIGIBLE:
-                    span.set_attribute("compliance_request.outcome", "unintelligible")
-                    sent = self._send_message(chat_id, render_unintelligible())
-                    if sent:
-                        print("[worker] Unintelligible reply sent")
-                    return bool(sent)
+                    return self._reply(span, meta, chat_id, "unintelligible", render_unintelligible(), "Unintelligible reply sent")
                 # Category.IN_SCOPE falls through to the RAG pipeline below.
 
             result = _run_rag(text)
 
             # Transient backend failure — not an answer, not an escalation; no rating prompt.
             if result.get("status") == "unavailable":
-                span.set_attribute("compliance_request.outcome", "unavailable")
-                sent = self._send_message(chat_id, render_unavailable(), retry=True)
-                if sent:
-                    print("[worker] Unavailable notice sent")
-                return bool(sent)
+                return self._reply(span, meta, chat_id, "unavailable", render_unavailable(),
+                                   "Unavailable notice sent", retry=True)
 
             # Grounding backstop. CLAUDE.md: "Agent must never answer without
             # citing a retrieved chunk." Two ways that was violated before, both
@@ -877,7 +922,7 @@ class TeamsBot:
             # hiding inside "answered".
             escalation = result.get("escalation", {})
             if not result.get("parse_success", True):
-                span.set_attribute("compliance_request.outcome", "escalated_parse_failure")
+                outcome = "escalated_parse_failure"
                 # A FIXED reason, never result["answer"] or raw_response: the
                 # renderer does not HTML-escape, so model output must not be
                 # interpolated into a message.
@@ -886,20 +931,22 @@ class TeamsBot:
                     {"escalation": {"reason": "The answer could not be read in the expected format."}},
                 )
             elif escalation.get("needed"):
-                span.set_attribute("compliance_request.outcome", "escalated")
+                outcome = "escalated"
                 html = render_escalation(text, result)
             elif result.get("answer") and result.get("citations"):
-                span.set_attribute("compliance_request.outcome", "answered")
+                outcome = "answered"
                 html = render_answer(result)
             elif result.get("answer"):
-                span.set_attribute("compliance_request.outcome", "escalated_ungrounded")
+                outcome = "escalated_ungrounded"
                 html = render_escalation(
                     text,
                     {"escalation": {"reason": "No policy source could be cited for this question."}},
                 )
             else:
-                span.set_attribute("compliance_request.outcome", "error")
+                outcome = "error"
                 html = render_error(text, "No answer returned from the pipeline.")
+            span.set_attribute("compliance_request.outcome", outcome)
+            meta["citations"] = len(result.get("citations") or [])
 
             # Answer and rating prompt as one Graph send, not two: RATING_PROMPT_HTML is
             # a self-contained <p><i>...</i></p> block and <hr> is Teams-allowed (CLAUDE.md's
@@ -908,6 +955,7 @@ class TeamsBot:
             # queue wait for the next question — halving Graph round-trips here removes it.
             # Worth retrying: the pipeline already spent ~16s producing this.
             sent = self._send_message(chat_id, html + "<hr>" + RATING_PROMPT_HTML, retry=True)
+            _finish_request_span(span, meta, outcome, html, bool(sent))
             if sent:
                 print("[worker] Reply sent")
                 # Arm rating capture only if the combined send succeeded. This is now
