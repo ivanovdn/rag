@@ -154,6 +154,9 @@ def _sent(monkeypatch, tmp_path, result):
         def set_attribute(self, k, v):
             self.attrs[k] = v
 
+        def set_status(self, status):
+            self.status = status
+
     span = _Span()
 
     class _Tracer:

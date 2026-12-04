@@ -25,3 +25,17 @@ def strip_html(text: str) -> str:
     clean = html.unescape(clean)
     clean = re.sub(r"\s+", " ", clean).strip()
     return clean
+
+
+def html_to_text(text: str) -> str:
+    """Teams HTML as plain text that keeps its line structure.
+
+    For the Phoenix output column: strip_html flattens everything onto one line,
+    which suits matching a rating but makes a five-citation answer unreadable.
+    """
+    if not text:
+        return ""
+    text = re.sub(r"<br\s*/?>|</p>|<hr\s*/?>|</li>", "\n", text, flags=re.IGNORECASE)
+    text = html.unescape(re.sub(r"<[^>]+>", "", text))
+    lines = (re.sub(r"[ \t]+", " ", line).strip() for line in text.splitlines())
+    return "\n".join(line for line in lines if line)

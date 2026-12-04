@@ -12,11 +12,13 @@ agent (rag.agent.build_agent), the router (rag.router.classify_message) and Grap
 """
 
 import asyncio
+import json
 
 import pytest
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from opentelemetry.trace import StatusCode
 
 import channels.teams.bot as bot_mod
 import rag.agent as agent_mod
@@ -214,9 +216,6 @@ def test_outcome_attribute_set_on_greeting_path(monkeypatch, request_span_tracer
     span = next(s for s in exporter.get_finished_spans() if s.name == "compliance_request")
     assert span.attributes["compliance_request.outcome"] == "greeting"
     assert span.attributes["compliance_request.question"] == "hello"
-    # Never record anything that identifies a person on this span.
-    assert "chat_id" not in span.attributes
-    assert "sender_name" not in span.attributes
 
 
 def test_outcome_attribute_set_on_answered_path(monkeypatch, request_span_tracer, teams_bot):
@@ -303,3 +302,170 @@ def test_the_worker_passes_the_enqueue_stamp_through(monkeypatch, teams_bot):
 
     assert seen["queued_at"] is not None, "the enqueue stamp never reached _answer"
     assert before <= seen["queued_at"] <= bot_mod.time.monotonic()
+
+
+# --- Phoenix columns: input, output, metadata, session, status ------------------
+
+
+def _root(exporter):
+    return next(s for s in exporter.get_finished_spans() if s.name == "compliance_request")
+
+
+def _greet(monkeypatch):
+    monkeypatch.setattr(bot_mod.settings, "router_enabled", True)
+    monkeypatch.setattr(
+        router_mod, "classify_message",
+        lambda text: RouterDecision(category=Category.GREETING, confidence=0.95),
+    )
+
+
+def _rag_returns(monkeypatch, result):
+    monkeypatch.setattr(bot_mod.settings, "router_enabled", False)
+    monkeypatch.setattr(bot_mod, "_run_rag", lambda q: result)
+
+
+_CITED = {
+    "answer": "According to AUP: 'Only IT installs software.'",
+    "citations": [{"doc_title": "AUP", "section": "Software", "clause": "", "clause_number": "4.7",
+                   "quote": "Only IT installs software."}],
+    "escalation": {"needed": False},
+}
+
+
+def test_root_span_records_the_question_as_its_input(monkeypatch, request_span_tracer, teams_bot):
+    _tracer, exporter = request_span_tracer
+    _greet(monkeypatch)
+
+    teams_bot._answer("chat1", "hello", "Ann")
+
+    attrs = _root(exporter).attributes
+    assert attrs["input.value"] == "hello"
+    assert attrs["input.mime_type"] == "text/plain"
+
+
+def test_root_span_groups_by_chat_and_names_the_sender(monkeypatch, request_span_tracer, teams_bot):
+    """Owner's decision 2026-12-04: names are already in feedback.jsonl and Phoenix
+    is internal, so a person's questions are grouped in the Sessions view."""
+    _tracer, exporter = request_span_tracer
+    _greet(monkeypatch)
+
+    teams_bot._answer("chat1", "hello", "Ann")
+
+    attrs = _root(exporter).attributes
+    assert attrs["session.id"] == "chat1"
+    assert attrs["user.id"] == "Ann"
+
+
+def test_root_span_output_is_the_reply_without_the_rating_prompt(monkeypatch, request_span_tracer, teams_bot):
+    _tracer, exporter = request_span_tracer
+    _rag_returns(monkeypatch, _CITED)
+
+    teams_bot._answer("chat1", "Can I install software?", "Ann")
+
+    output = _root(exporter).attributes["output.value"]
+    assert "📄 AUP" in output
+    assert '"Only IT installs software."' in output
+    assert "Was this helpful" in teams_bot._sent[0]  # the user did get the prompt...
+    assert "Was this helpful" not in output           # ...but the output column does not show it
+
+
+def test_root_span_status_is_ok_for_an_answer(monkeypatch, request_span_tracer, teams_bot):
+    _tracer, exporter = request_span_tracer
+    _rag_returns(monkeypatch, _CITED)
+
+    teams_bot._answer("chat1", "Can I install software?", "Ann")
+
+    assert _root(exporter).status.status_code == StatusCode.OK
+
+
+@pytest.mark.parametrize(
+    "result, status, description",
+    [
+        ({"status": "unavailable"}, StatusCode.ERROR, "unavailable"),
+        ({"answer": "{trunc", "citations": [], "escalation": {"needed": False}, "parse_success": False},
+         StatusCode.ERROR, "escalated_parse_failure"),
+        ({"answer": "prose", "citations": [], "escalation": {"needed": False}, "parse_success": True},
+         StatusCode.ERROR, "escalated_ungrounded"),
+        ({"answer": "", "citations": [], "escalation": {"needed": True, "reason": "No policy."}},
+         StatusCode.OK, None),
+    ],
+    ids=["unavailable", "parse_failure", "ungrounded", "escalated_by_model"],
+)
+def test_root_span_status_follows_the_outcome(monkeypatch, request_span_tracer, teams_bot,
+                                              result, status, description):
+    """A model's own escalation is the bot working as designed (OK). The other three
+    mean the user did not get what the bot is for."""
+    _tracer, exporter = request_span_tracer
+    _rag_returns(monkeypatch, result)
+
+    teams_bot._answer("chat1", "Can I install software?", "Ann")
+
+    span = _root(exporter)
+    assert span.status.status_code == status
+    assert span.status.description == description
+
+
+def test_root_span_status_is_error_when_the_reply_is_not_delivered(monkeypatch, request_span_tracer, teams_bot):
+    _tracer, exporter = request_span_tracer
+    _rag_returns(monkeypatch, _CITED)
+    monkeypatch.setattr(teams_bot, "_send_message", lambda chat_id, text, content_type="html", retry=False: False)
+
+    assert teams_bot._answer("chat1", "Can I install software?", "Ann") is False
+
+    span = _root(exporter)
+    assert span.status.status_code == StatusCode.ERROR
+    assert span.status.description == "reply not delivered"
+    assert json.loads(span.attributes["metadata"])["delivered"] is False
+    assert "📄 AUP" in span.attributes["output.value"]  # what we tried to say is still visible
+
+
+def test_root_span_metadata_carries_outcome_router_and_citations(monkeypatch, request_span_tracer, teams_bot):
+    _tracer, exporter = request_span_tracer
+    monkeypatch.setattr(bot_mod.settings, "router_enabled", True)
+    monkeypatch.setattr(
+        router_mod, "classify_message",
+        lambda text: RouterDecision(category=Category.IN_SCOPE, confidence=0.91),
+    )
+    monkeypatch.setattr(bot_mod, "_run_rag", lambda q: _CITED)
+    monkeypatch.setattr(bot_mod.settings, "git_commit", "abc1234")
+
+    teams_bot._answer("chat1", "Can I install software?", "Ann")
+
+    meta = json.loads(_root(exporter).attributes["metadata"])
+    assert meta == {
+        "queue_wait_ms": 0,
+        "build": "abc1234",
+        "router_category": "in_scope",
+        "router_confidence": 0.91,
+        "citations": 1,
+        "outcome": "answered",
+        "delivered": True,
+    }
+
+
+def test_metadata_without_the_router_has_no_router_keys(monkeypatch, request_span_tracer, teams_bot):
+    _tracer, exporter = request_span_tracer
+    _rag_returns(monkeypatch, _CITED)
+
+    teams_bot._answer("chat1", "Can I install software?", "Ann")
+
+    meta = json.loads(_root(exporter).attributes["metadata"])
+    assert "router_category" not in meta and "router_confidence" not in meta
+    assert meta["outcome"] == "answered"
+
+
+def test_an_exception_marks_the_root_span_as_an_error(monkeypatch, request_span_tracer, teams_bot):
+    """Passes before this task: start_as_current_span records the exception. It guards
+    against a set_status(OK) that would run first and make the ERROR a no-op."""
+    _tracer, exporter = request_span_tracer
+    monkeypatch.setattr(bot_mod.settings, "router_enabled", False)
+
+    def boom(q):
+        raise RuntimeError("renderer blew up")
+
+    monkeypatch.setattr(bot_mod, "_run_rag", boom)
+
+    with pytest.raises(RuntimeError):
+        teams_bot._answer("chat1", "Can I install software?", "Ann")
+
+    assert _root(exporter).status.status_code == StatusCode.ERROR

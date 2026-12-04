@@ -1,4 +1,4 @@
-from channels.teams.utils import safe_get_nested, strip_html
+from channels.teams.utils import html_to_text, safe_get_nested, strip_html
 
 
 def test_safe_get_nested_returns_value():
@@ -27,3 +27,21 @@ def test_strip_html_decodes_entities():
 
 def test_strip_html_empty_input():
     assert strip_html("") == ""
+
+
+def test_html_to_text_unescapes_entities_and_keeps_line_breaks():
+    html = (
+        '<p><b>📄 Acceptable Use Policy</b><br><b>Section:</b> Software &amp; Licences</p>\n'
+        '<p><i>"Only IT may install &quot;approved&quot; software."</i></p><hr>'
+        "<p>Second</p>"
+    )
+    assert html_to_text(html) == (
+        "📄 Acceptable Use Policy\n"
+        "Section: Software & Licences\n"
+        '"Only IT may install "approved" software."\n'
+        "Second"
+    )
+
+
+def test_html_to_text_of_nothing_is_empty():
+    assert html_to_text("") == ""
