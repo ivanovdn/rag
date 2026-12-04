@@ -82,6 +82,16 @@ def rewrite_identity() -> dict[str, str]:
     return {"query_rewrite": mode, "rewrite_prompt_sha12": sha12(prompt) if prompt else ""}
 
 
+
+def llm_options_identity() -> dict[str, str]:
+    """The Ollama window and reply cap that served a request, so a trace or an
+    experiment says which configuration it ran under (plan 2026-12-04)."""
+    return {
+        "ollama_num_ctx": str(settings.ollama_num_ctx),
+        "ollama_num_predict": str(settings.ollama_num_predict),
+    }
+
+
 def reranker_identity() -> dict[str, str]:
     """The reranker prompt as sent: instruction plus the backend's wrapper.
 

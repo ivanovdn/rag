@@ -102,7 +102,7 @@ def test_the_request_budget_fits_in_the_context_window():
     from rag.agent import FIXED_OVERHEAD_TOKENS, MAX_SOURCE_TOKENS, SYSTEM_PROMPT
 
     num_ctx = settings.ollama_num_ctx
-    num_predict = 1024
+    num_predict = settings.ollama_num_predict
 
     assert len(SYSTEM_PROMPT) == 2350, (
         "SYSTEM_PROMPT changed; re-measure FIXED_OVERHEAD_TOKENS with "
@@ -159,3 +159,47 @@ def test_the_dead_agent_settings_are_gone():
     has_prefix = hasattr(settings, "escalation_ticket_prefix")
     assert not has_iterations
     assert not has_prefix
+
+
+def test_ollama_llm_gets_num_predict_from_settings(monkeypatch):
+    monkeypatch.setattr(settings, "llm_backend", "ollama")
+    monkeypatch.setattr(settings, "ollama_num_predict", 1777)
+    assert get_llm().additional_kwargs["num_predict"] == 1777
+
+
+def test_the_num_predict_default_is_unchanged():
+    """Production changes through .env only (plan 2026-12-04, Task 3)."""
+    assert settings.ollama_num_predict == 1024
+
+
+def test_no_constrained_decoding_is_sent(monkeypatch):
+    """Condition 2 of the MoE+CUDA crash (spec 2026-09-17 §2) is constrained
+    decoding: tools, `format` or a JSON schema. The agent is tool-free; this pins
+    that get_llm() adds no format either."""
+    monkeypatch.setattr(settings, "llm_backend", "ollama")
+    llm = get_llm()
+    assert "format" not in llm.additional_kwargs
+    assert not getattr(llm, "json_mode", False)
+
+
+def test_budget_check_rejects_a_reply_cap_that_does_not_fit():
+    from rag.agent import FIXED_OVERHEAD_TOKENS, MAX_SOURCE_TOKENS, request_budget_ok
+
+    room = 4096 - FIXED_OVERHEAD_TOKENS - MAX_SOURCE_TOKENS
+    assert request_budget_ok(4096, room)
+    assert not request_budget_ok(4096, room + 1)
+
+
+def test_option_a_fits_the_budget():
+    """Task 3 ships OLLAMA_NUM_PREDICT=1900 at 4096."""
+    from rag.agent import request_budget_ok
+
+    assert request_budget_ok(4096, 1900)
+
+
+def test_identity_records_the_ollama_sizes(monkeypatch):
+    from rag.run_identity import llm_options_identity
+
+    monkeypatch.setattr(settings, "ollama_num_ctx", 4096)
+    monkeypatch.setattr(settings, "ollama_num_predict", 1900)
+    assert llm_options_identity() == {"ollama_num_ctx": "4096", "ollama_num_predict": "1900"}

@@ -209,6 +209,15 @@ def _startup_identity() -> tuple[list[str], str]:
         )
         return lines, ""
 
+    from rag.agent import request_budget_ok  # deferred: observability-first, like _answer's
+
+    if not request_budget_ok(settings.ollama_num_ctx, settings.ollama_num_predict):
+        lines.append(
+            f"WARNING: OLLAMA_NUM_PREDICT={settings.ollama_num_predict} does not fit beside the "
+            f"largest observed prompt in OLLAMA_NUM_CTX={settings.ollama_num_ctx}; long prompts "
+            "will be trimmed by Ollama"
+        )
+
     url = settings.active_ollama_url
     expected = settings.llm_model_digest.strip().lower()
     try:
@@ -760,6 +769,7 @@ class TeamsBot:
         The digest is the one read at startup -- the banner says so if it moved.
         """
         from rag.run_identity import (  # deferred: observability-first
+            llm_options_identity,
             prompt_identity,
             reranker_identity,
             rewrite_identity,
@@ -772,6 +782,7 @@ class TeamsBot:
             "identity.router_prompt_sha12": router_prompt_sha12(),
             **{f"identity.{k}": v for k, v in prompt_identity().items()},
             **{f"identity.{k}": v for k, v in rewrite_identity().items()},
+            **{f"identity.{k}": v for k, v in llm_options_identity().items()},
             **{f"identity.{k}": v for k, v in reranker_identity().items()},
             "identity.reranker_doc_header": (
                 str(settings.reranker_doc_header).lower() if settings.reranker_enabled else ""
