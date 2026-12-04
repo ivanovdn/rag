@@ -36,6 +36,8 @@ def html_to_text(text: str) -> str:
     if not text:
         return ""
     text = re.sub(r"<br\s*/?>|</p>|<hr\s*/?>|</li>", "\n", text, flags=re.IGNORECASE)
-    text = html.unescape(re.sub(r"<[^>]+>", "", text))
+    # Real tags only (a letter after `<` or `</`): the renderer does not escape
+    # policy text, and a bare `< 5` in a quote is text in Teams, not a tag.
+    text = html.unescape(re.sub(r"</?[A-Za-z][^>]*>", "", text))
     lines = (re.sub(r"[ \t]+", " ", line).strip() for line in text.splitlines())
     return "\n".join(line for line in lines if line)

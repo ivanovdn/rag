@@ -45,3 +45,11 @@ def test_html_to_text_unescapes_entities_and_keeps_line_breaks():
 
 def test_html_to_text_of_nothing_is_empty():
     assert html_to_text("") == ""
+
+
+def test_html_to_text_keeps_a_bare_less_than_sign():
+    """The renderer does not HTML-escape, so a quote with a comparison reaches
+    html_to_text raw. Teams shows `< 5` as text (it is not a tag); stripping
+    from `<` to the next `>` would delete words and can invert the clause."""
+    html = "<p><i>\"Records held < 5 years must be kept; those > 7 years destroyed.\"</i></p>"
+    assert html_to_text(html) == '"Records held < 5 years must be kept; those > 7 years destroyed."'

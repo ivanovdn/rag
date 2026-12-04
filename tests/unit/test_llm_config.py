@@ -168,8 +168,12 @@ def test_ollama_llm_gets_num_predict_from_settings(monkeypatch):
 
 
 def test_the_num_predict_default_is_unchanged():
-    """Production changes through .env only (plan 2026-12-04, Task 3)."""
-    assert settings.ollama_num_predict == 1024
+    """Production changes through .env only (plan 2026-12-04, Task 3). Reads the
+    field's default, not the loaded settings: a checkout whose .env mirrors
+    production (OLLAMA_NUM_PREDICT=1900) must not turn this red."""
+    from config import Settings
+
+    assert Settings.model_fields["ollama_num_predict"].default == 1024
 
 
 def test_no_constrained_decoding_is_sent(monkeypatch):
