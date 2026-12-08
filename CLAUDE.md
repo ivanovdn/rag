@@ -37,6 +37,7 @@ rag/
   reranker.py        # /v1/rerank (llama-server OR vllm)
   agent.py           # AgentWorkflow + system prompt + ComplianceAnswer schema + get_llm()
   response.py        # parse_agent_response() — JSON parser for agent output
+  quotes.py          # add_lead_ins(): a list-item quote is shown after the line introducing its list (computed from the sources the agent saw)
   router.py          # pre-retrieval classify_message() + resolve() (greeting/in_scope/out_of_scope/unintelligible)
   resilience.py      # is_transient() + retry_transient() — classify/retry transient backend failures
   observability.py   # Phoenix init + get_tracer() + record_infra_unavailable() + record_classification()

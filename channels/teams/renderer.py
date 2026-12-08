@@ -117,7 +117,11 @@ def render_answer(result: dict) -> str:
         parts.append(f"<p>{'<br>'.join(location_lines)}</p>")
 
         if quote:
-            parts.append(f"<p><i>\"{quote}\"</i></p>")
+            # lead_in (rag/quotes.py): the line introducing the list this quote is an
+            # item of, verbatim from the same source, so a fragment reads as a sentence.
+            lead_in = c.get("lead_in")
+            shown = f"{lead_in} {quote}" if lead_in else quote
+            parts.append(f"<p><i>\"{shown}\"</i></p>")
 
     return "\n".join(parts)
 
