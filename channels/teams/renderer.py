@@ -5,28 +5,37 @@ Teams-compatible HTML.
 """
 
 
+# The greeting reply. The how-to is not here: a greeting already got an ack
+# carrying it (see ACK_HTML).
 WELCOME_HTML = """<p><b>Trinetix Compliance Q&amp;A bot</b></p>
 
 <p>Hi! I quote policy rather than interpret it, so I won't give you a
 personal ruling — I point you to the exact <b>policy</b>, <b>section</b>,
-and <b>clause</b>.</p>
+and <b>clause</b>.</p>"""
 
-<hr>
-
-<p><b>How to use</b></p>
+# Lives on every ack (owner, 2026-12-08: not everyone greets the bot, so in the
+# welcome alone it reached too few users). Wait time measured from Phoenix:
+# answered questions took 11-28s after the 2026-12-04 cut-off fix, plus up to 5s
+# before the poll sees the message — re-measure when the pipeline changes.
+HOW_TO_HTML = """<p><b>How to use</b></p>
 <ul>
 <li>Ask your question in plain English.</li>
 <li>I don't remember earlier messages yet — put your whole question in one message.</li>
-<li>Lookups take ~30–60 seconds.</li>
+<li>Lookups take ~10–30 seconds.</li>
 <li>Type <code>start</code> anytime to see this again.</li>
 </ul>"""
+
+# The start/help reply. A command gets no ack, so it carries the how-to itself —
+# the same text the welcome showed before the how-to moved to the ack.
+HELP_HTML = f"{WELCOME_HTML}\n\n<hr>\n\n{HOW_TO_HTML}"
 
 # Sent by the poll thread the moment a message is seen — before routing, so it
 # must read correctly whether the reply turns out to be an answer, a greeting,
 # or an out-of-scope redirect.
 ACK_HTML = (
     "<p><b>Got your message.</b><br>"
-    "<i>Looking into it — this can take up to a minute.</i></p>"
+    "<i>Looking into it…</i></p>\n"
+    + HOW_TO_HTML
 )
 
 # Shown when a backend (policy DB / models) is transiently unreachable.

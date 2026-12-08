@@ -375,3 +375,14 @@ def test_run_rag_truncates_a_long_llm_error_message(monkeypatch, capsys):
     logged = capsys.readouterr().out
     assert "x" * 500 not in logged
     assert "x" * 200 in logged
+
+
+@pytest.mark.parametrize("command", ["start", "/help"])
+def test_start_and_help_send_the_intro_and_the_how_to(monkeypatch, qbot, command):
+    """The how-to left the welcome for the ack, and a command gets no ack — so the
+    command reply must carry both, or `help` would stop showing any instructions."""
+    from channels.teams.renderer import HELP_HTML
+    monkeypatch.setattr(bot, "_run_rag", lambda q: pytest.fail("a command must not run RAG"))
+    qbot._handle_inbound("chat1", command, "Ann", "m1", datetime.now(timezone.utc))
+    assert qbot._sent == [HELP_HTML]
+    assert qbot._work_q.qsize() == 0
