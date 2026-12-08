@@ -34,7 +34,7 @@ HELP_HTML = f"{WELCOME_HTML}\n\n<hr>\n\n{HOW_TO_HTML}"
 # or an out-of-scope redirect.
 ACK_HTML = (
     "<p><b>Got your message.</b><br>"
-    "<i>Looking into it — this can take up to a minute.</i></p>\n"
+    "<i>Looking into it…</i></p>\n"
     + HOW_TO_HTML
 )
 

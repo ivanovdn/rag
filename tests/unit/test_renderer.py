@@ -120,7 +120,8 @@ def test_ack_carries_the_how_to():
     real English question in the replay). Wait time measured from Phoenix: answered
     questions 11-28s since the 2026-12-04 cut-off fix, plus up to 5s poll delay."""
     from channels.teams.renderer import ACK_HTML, HOW_TO_HTML
-    assert ACK_HTML.startswith("<p><b>Got your message.</b>")
+    assert ACK_HTML.startswith("<p><b>Got your message.</b><br><i>Looking into it…</i></p>")
+    assert "minute" not in ACK_HTML  # one wait estimate only: the how-to's (owner, 2026-12-08)
     assert ACK_HTML.endswith(HOW_TO_HTML)
     assert "Ask your question in plain English." in HOW_TO_HTML
     assert "one message" in HOW_TO_HTML  # statelessness hint
