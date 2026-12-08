@@ -81,33 +81,62 @@ def quote_lead_in(source: SourceText, quote: str) -> str:
 
     # The quote's first line must start a source line (or, when the model joined
     # two list lines with a space, contain a whole one). A line that is not found
-    # means the model trimmed or reworded it: no lead-in, rather than a guess.
-    i = next(
-        (
-            k
-            for k, line in enumerate(lines)
-            if line.startswith(q) or (q.startswith(line) and len(line) >= _MIN_QUOTE_CHARS)
-        ),
-        None,
-    )
-    if not i:  # not found, or the quote starts at the clause's first line
+    # means the model trimmed or reworded it: no lead-in, rather than a guess. A
+    # line found twice (the same item under two lists) could belong to either.
+    matches = [
+        k
+        for k, line in enumerate(lines)
+        if line.startswith(q) or (q.startswith(line) and len(line) >= _MIN_QUOTE_CHARS)
+    ]
+    if len(matches) != 1 or matches[0] == 0:  # not found, ambiguous, or the clause's first line
         return ""
+    i = matches[0]
 
     j = next((k for k in range(i - 1, -1, -1) if lines[k].endswith(":")), None)
     if j is None:
         return ""
+    # The parser keeps no bullet levels, so a chunk cannot say where a list nests or
+    # ends. When lines sit between the stem and the quote, trust only a flat list that
+    # is still open: an earlier ":" line means the stem may be a nested sublist (a
+    # parent item would read as its exception), and a "." line means the list closed
+    # (a following paragraph would read as one of its items).
+    if i > j + 1 and (
+        any(lines[k].endswith(":") for k in range(j))
+        or any(lines[k].endswith(".") for k in range(j + 1, i))
+    ):
+        return ""
 
     stem = lines[j]
+    if " | " in stem:  # a table row (ingest's _table_to_text), not a list introduction
+        return ""
     if j == 0:
-        # The renderer already shows "Clause 4.5: Team Members" above the quote.
-        stem = re.sub(r"^\d+(?:\.\d+)*\.?\s*", "", stem)
+        # The renderer already shows "Clause 4.5: Team Members" above the quote. Strip
+        # only that number and that name, and only whole: "72 hours" and "Staffing"
+        # are policy words.
+        if source.clause_number:
+            stem = re.sub(rf"^{re.escape(source.clause_number)}\.?(?=\s)\s*", "", stem)
         clause = _normalise(source.clause).strip()
-        if clause and stem.startswith(clause):
+        if clause and stem.startswith(clause) and not stem[len(clause):len(clause) + 1].isalnum():
             stem = stem[len(clause):].lstrip(" :.")
     stem = re.split(r"(?<=[.;!?])\s+", stem)[-1].strip()
     if not stem or stem in quote_norm:
         return ""
     return stem if i == j + 1 else f"{stem} …"
+
+
+def _key(value) -> str:
+    return " ".join(str(value).split()).casefold()
+
+
+def _names_this_source(citation: dict, source: SourceText) -> bool:
+    """False when the citation's own doc_title or clause_number names a different
+    source than its source_number does — a mislabelled number would otherwise borrow
+    a lead-in from the wrong clause when both share an item's text."""
+    for field, expected in (("doc_title", source.doc_title), ("clause_number", source.clause_number)):
+        given = citation.get(field)
+        if given not in (None, "") and _key(given) != _key(expected):
+            return False
+    return True
 
 
 def add_lead_ins(result: dict, sources: str) -> dict:
@@ -123,20 +152,23 @@ def add_lead_ins(result: dict, sources: str) -> dict:
     for citation in citations:
         if not isinstance(citation, dict):
             continue
+        # Only this function sets lead_in: one the model wrote would be rendered
+        # inside the quote marks as if it were policy text.
+        citation.pop("lead_in", None)
         quote = citation.get("quote")
         if not isinstance(quote, str) or not quote.strip():
             continue
+        # A non-bool int or an ASCII digit string names a source; anything else
+        # (None, True, 1.0, inf, "١") does not — int(inf) would raise.
         number = citation.get("source_number")
-        if isinstance(number, bool):  # True is an int; it names no source
-            continue
-        try:
+        if isinstance(number, str) and re.fullmatch(r"[0-9]+", number):
             number = int(number)
-        except (TypeError, ValueError):
+        if isinstance(number, bool) or not isinstance(number, int):
             continue
         if parsed is None:
             parsed = parse_sources(sources)
         source = parsed.get(number)
-        if source is None:
+        if source is None or not _names_this_source(citation, source):
             continue
         lead_in = quote_lead_in(source, quote)
         if lead_in:

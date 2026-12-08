@@ -177,7 +177,13 @@ def _run_rag(question: str) -> dict:
             "escalation": {"needed": True, "reason": str(e)},
         }
 
-    return add_lead_ins(parse_agent_response(str(response)), pre.sources)
+    result = parse_agent_response(str(response))
+    try:
+        return add_lead_ins(result, pre.sources)
+    except Exception as e:
+        # The lead-in is cosmetic (rag/quotes.py): a bug in it must never cost the answer.
+        print(f"[worker] WARNING: lead-in step failed, answer sent without it: {type(e).__name__}: {e}")
+        return result
 
 
 def _startup_identity() -> tuple[list[str], str]:

@@ -237,3 +237,22 @@ def test_a_cited_answer_is_still_answered(monkeypatch, tmp_path):
     })
 
     assert outcome == "answered"
+
+
+def test_a_failing_lead_in_step_never_costs_the_answer(monkeypatch):
+    """The lead-in is cosmetic: any exception in it must fall back to the parsed answer."""
+    monkeypatch.setattr(sf, "prefetch", lambda q: sf.PrefetchResult("ok", "=== RETRIEVED POLICY SOURCES ===\n\n[Source 1] P"))
+    reply = ('{"answer": "a", "citations": [{"source_number": 1, "doc_title": "P", "quote": "some quoted text here"}], '
+             '"escalation": {"needed": false, "reason": ""}}')
+
+    class _Agent:
+        async def run(self, user_msg):
+            return reply
+
+    def _boom(result, sources):
+        raise RuntimeError("lead-in bug")
+
+    monkeypatch.setattr("rag.agent.build_agent", lambda: _Agent())
+    monkeypatch.setattr(bot, "add_lead_ins", _boom)
+    result = bot._run_rag("q")
+    assert result["citations"][0]["quote"] == "some quoted text here"

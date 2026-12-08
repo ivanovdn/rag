@@ -133,3 +133,83 @@ def test_add_lead_ins_tolerates_odd_source_numbers():
 def test_add_lead_ins_leaves_malformed_results_alone():
     for result in ({}, {"citations": None}, {"citations": "x"}, {"citations": ["x", {"quote": 5}, {}]}):
         assert add_lead_ins(result, "=== RETRIEVED POLICY SOURCES ===") is result
+
+
+# --- final-review fixes: when in doubt, no lead-in --------------------------
+#
+# Each shape below rendered verbatim text whose combination misrepresented the
+# policy (a prohibition read as an exception, a permission read as a prohibition),
+# garbled it, or crashed the answer path.
+
+def test_an_item_after_a_nested_sublist_gets_no_lead_in():
+    src = SourceText("P", "5.2", "Prohibited",
+        "5.2. Prohibited: Staff must not:\nuse personal devices for Company data, except:\n"
+        "when approved in writing by IT;\nin a declared emergency;\nstore customer data on removable media.")
+    assert quote_lead_in(src, "store customer data on removable media.") == ""
+
+
+def test_a_paragraph_after_a_closed_list_gets_no_lead_in():
+    src = SourceText("P", "3.2", "Acceptable Use",
+        "3.2. Acceptable Use: Users must not:\ninstall unapproved software;\nshare their credentials.\n"
+        "Users may use personal email for occasional private messages.")
+    assert quote_lead_in(src, "Users may use personal email for occasional private messages.") == ""
+
+
+def test_a_table_row_is_never_a_lead_in():
+    src = SourceText("P", "4.1", "Retention",
+        "4.1. Retention: Records are kept as follows:\nRecord: Invoices | Period: 7 years | Note:\n"
+        "Record: Contracts | Period: 10 years | Note: after expiry")
+    assert quote_lead_in(src, "Record: Contracts | Period: 10 years | Note: after expiry") == ""
+
+
+def test_a_leading_number_that_is_not_the_clause_number_is_kept():
+    src = SourceText("P", "", "",
+        "72 hours after a breach is confirmed, the DPO must:\nnotify the supervisory authority;\ninform affected clients.")
+    assert quote_lead_in(src, "inform affected clients.") == "72 hours after a breach is confirmed, the DPO must: …"
+
+
+def test_a_clause_name_is_stripped_only_as_a_whole_word():
+    src = SourceText("P", "", "Staff", "Staffing levels must:\ncover every shift in full;\nbe reviewed every year.")
+    assert quote_lead_in(src, "be reviewed every year.") == "Staffing levels must: …"
+
+
+def test_an_item_found_under_two_lists_gets_no_lead_in():
+    src = SourceText("P", "7.1", "Duties",
+        "7.1. Duties: Employees must:\nreport incidents promptly;\nContractors must:\nreport incidents promptly;")
+    assert quote_lead_in(src, "report incidents promptly;") == ""
+
+
+def test_a_citation_naming_another_clause_gets_no_lead_in():
+    sources = format_sources([{"doc_title": STAFF.doc_title, "section": "Roles", "clause_number": "4.5",
+                               "clause": "Staff", "text": STAFF.text}])
+    quote = "be aware of and report incidents in their area;"
+    result = {"citations": [
+        {"source_number": 1, "clause_number": "9.9", "quote": quote},
+        {"source_number": 1, "doc_title": "Another Policy", "quote": quote},
+        {"source_number": 1, "doc_title": "sample risk policy", "clause_number": "4.5", "quote": quote},
+    ]}
+    cits = add_lead_ins(result, sources)["citations"]
+    assert "lead_in" not in cits[0] and "lead_in" not in cits[1]
+    assert cits[2]["lead_in"] == "Staff are required to: …"  # title compared case- and space-insensitively
+
+
+def test_add_lead_ins_survives_an_infinite_source_number():
+    sources = format_sources([{"doc_title": "P", "section": "S", "clause_number": "4.5", "clause": "Staff",
+                               "text": STAFF.text}])
+    quote = "be aware of and report incidents in their area;"
+    result = {"citations": [{"source_number": float("inf"), "quote": quote},
+                            {"source_number": 1.0, "quote": quote},
+                            {"source_number": "١", "quote": quote}]}
+    assert all("lead_in" not in c for c in add_lead_ins(result, sources)["citations"])
+
+
+def test_a_model_written_lead_in_is_dropped():
+    sources = format_sources([{"doc_title": "P", "section": "S", "clause_number": "4.5", "clause": "Staff",
+                               "text": STAFF.text}])
+    invented = "Invented text the policy never says:"
+    result = {"citations": [
+        {"source_number": 1, "quote": "a paraphrase that matches nothing at all", "lead_in": invented},
+        {"source_number": 1, "lead_in": invented},
+        {"source_number": None, "quote": "be aware of and report incidents in their area;", "lead_in": invented},
+    ]}
+    assert all("lead_in" not in c for c in add_lead_ins(result, sources)["citations"])
