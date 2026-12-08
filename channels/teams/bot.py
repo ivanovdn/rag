@@ -19,6 +19,7 @@ from rag.quotes import add_lead_ins
 from channels.teams.utils import html_to_text, safe_get_nested, strip_html
 from channels.teams.renderer import (
     ACK_HTML,
+    HELP_HTML,
     RATING_PROMPT_HTML,
     RATING_THANKS_HTML,
     WELCOME_HTML,
@@ -678,7 +679,7 @@ class TeamsBot:
 
         if text.lower() in ("start", "/start", "help", "/help"):
             _pending_ratings.pop(chat_id, None)
-            self._send_message(chat_id, WELCOME_HTML)
+            self._send_message(chat_id, HELP_HTML)
             return True
 
         if text == "[media/emoji]":

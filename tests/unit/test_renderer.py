@@ -72,12 +72,22 @@ def test_render_unavailable_is_safe_html():
     assert "Errno" not in html and "Exception" not in html  # no raw error leakage
 
 
-def test_welcome_html_sets_expectations_and_is_safe():
+def test_welcome_html_is_the_intro_only_and_safe():
+    """The how-to moved to the ack (owner, 2026-12-08): a greeting already got an
+    ack carrying it, so repeating it in the welcome would show it twice."""
     from channels.teams.renderer import WELCOME_HTML
     assert "Trinetix Compliance" in WELCOME_HTML  # bot identity
     assert "quote policy rather than interpret" in WELCOME_HTML  # pointer-not-advisor expectation
-    assert "one message" in WELCOME_HTML  # statelessness hint
+    assert "How to use" not in WELCOME_HTML
     assert "<div" not in WELCOME_HTML  # Teams-safe tags only
+
+
+def test_help_html_is_the_intro_then_the_how_to():
+    """start/help gets no ack, so its reply must carry the how-to itself — else
+    the how-to's own 'Type start anytime to see this again' would be false."""
+    from channels.teams.renderer import HELP_HTML, HOW_TO_HTML, WELCOME_HTML
+    assert HELP_HTML.startswith(WELCOME_HTML)
+    assert HELP_HTML.endswith(HOW_TO_HTML)
 
 
 def test_render_out_of_scope_is_safe_html():
@@ -102,3 +112,18 @@ def test_render_answer_refuses_an_uncited_answer():
 
     with pytest.raises(ValueError):
         render_answer({"answer": "some ungrounded prose", "citations": []})
+
+
+def test_ack_carries_the_how_to():
+    """Every question gets the ack, greeting or not, so the how-to rides on it
+    (owner, 2026-12-08: instead of a not_english router category, which refused a
+    real English question in the replay). Wait time measured from Phoenix: answered
+    questions 11-28s since the 2026-12-04 cut-off fix, plus up to 5s poll delay."""
+    from channels.teams.renderer import ACK_HTML, HOW_TO_HTML
+    assert ACK_HTML.startswith("<p><b>Got your message.</b>")
+    assert ACK_HTML.endswith(HOW_TO_HTML)
+    assert "Ask your question in plain English." in HOW_TO_HTML
+    assert "one message" in HOW_TO_HTML  # statelessness hint
+    assert "Lookups take ~10–30 seconds." in HOW_TO_HTML
+    assert "30–60" not in ACK_HTML
+    assert "<div" not in ACK_HTML  # Teams-safe tags only

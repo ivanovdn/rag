@@ -14,7 +14,7 @@ instant, fixed reply.
 
 Why this matters:
 
-- A "hi" or an off-topic message no longer triggers a slow (~30–60 second) policy lookup.
+- A "hi" or an off-topic message no longer triggers a slow (~10–30 second) policy lookup.
 - Off-topic messages no longer risk being forwarded to the Compliance team as if they were
   unanswerable compliance questions.
 - Every decision is **recorded for audit**: the exact message, the kind the bot chose, and how
@@ -69,7 +69,7 @@ Gibberish, random characters, or text typed with the wrong keyboard layout.
 - **If the AI check itself fails** (for any technical reason), the bot also defaults to searching.
   It never silently refuses a question.
 - It treats **each message on its own** — it does not remember earlier messages, which is why the
-  welcome asks you to put your whole question in one message.
+  reply to every question asks you to put your whole question in one message.
 - It only ever answers from **approved policy text**. It quotes policy; it does not give a
   personal opinion or interpretation. Judgment calls go to the Compliance team.
 
