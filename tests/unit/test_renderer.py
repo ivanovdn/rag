@@ -23,6 +23,14 @@ def test_render_answer_single_citation_structure():
     assert "<div" not in html  # only Teams-safe tags
 
 
+def test_render_answer_puts_the_lead_in_inside_the_quote():
+    result = {"answer": "", "citations": [
+        {"doc_title": "P", "clause_number": "4.5", "clause": "Staff",
+         "lead_in": "Staff are required to: …", "quote": "be aware;"},
+    ]}
+    assert '<i>"Staff are required to: … be aware;"</i>' in render_answer(result)
+
+
 def test_render_answer_multi_citation_does_not_repeat_answer_text():
     result = {"answer": "DUPLICATE_ME", "citations": [
         {"doc_title": "A", "quote": "q1"},

@@ -120,6 +120,25 @@ def test_the_sources_reach_the_agent(monkeypatch):
     assert "[Source 1] AUP" in seen["msg"]
 
 
+def test_a_list_item_quote_comes_back_with_its_lead_in(monkeypatch):
+    text = ("4.5. Staff: Staff are required to:\nfollow this Policy in daily work;\n"
+            "be aware of and report incidents in their area;")
+    sources = sp.format_sources([{"doc_title": "P", "section": "Roles", "clause_number": "4.5",
+                                  "clause": "Staff", "text": text}])
+    monkeypatch.setattr(sf, "prefetch", lambda q: sf.PrefetchResult("ok", sources))
+    reply = ('{"answer": "a", "citations": [{"source_number": 1, "doc_title": "P", "section": "Roles", '
+             '"clause": "Staff", "clause_number": "4.5", "quote": "be aware of and report incidents in their area;"}], '
+             '"escalation": {"needed": false, "reason": ""}}')
+
+    class _Agent:
+        async def run(self, user_msg):
+            return reply
+
+    monkeypatch.setattr("rag.agent.build_agent", lambda: _Agent())
+    result = bot._run_rag("How do I report incidents?")
+    assert result["citations"][0]["lead_in"] == "Staff are required to: …"
+
+
 # --- the grounding backstop -------------------------------------------------
 #
 # CLAUDE.md: "Agent must never answer without citing a retrieved chunk."

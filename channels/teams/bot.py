@@ -15,6 +15,7 @@ import requests
 
 from config import settings
 from rag.model_digest import ollama_model_digest
+from rag.quotes import add_lead_ins
 from channels.teams.utils import html_to_text, safe_get_nested, strip_html
 from channels.teams.renderer import (
     ACK_HTML,
@@ -176,7 +177,7 @@ def _run_rag(question: str) -> dict:
             "escalation": {"needed": True, "reason": str(e)},
         }
 
-    return parse_agent_response(str(response))
+    return add_lead_ins(parse_agent_response(str(response)), pre.sources)
 
 
 def _startup_identity() -> tuple[list[str], str]:
