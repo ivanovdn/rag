@@ -84,6 +84,29 @@ def test_junk_entries_are_dropped_and_real_citations_kept():
     assert parse_agent_response(raw)["citations"] == [_AUP]
 
 
+@pytest.mark.parametrize("escalation", ["null", '"yes"', "[]", "5"])
+def test_an_escalation_that_is_not_an_object_parses_to_not_needed(escalation):
+    """bot._answer calls escalation.get("needed"): a null escalation crashed the
+    worker ("Something went wrong") whatever the reply cited."""
+    raw = '{"citations": [], "escalation": %s}' % escalation
+    assert parse_agent_response(raw)["escalation"] == {"needed": False, "reason": ""}
+
+
+def test_a_boolean_escalation_keeps_its_meaning():
+    raw = '{"citations": [], "escalation": true}'
+    assert parse_agent_response(raw)["escalation"] == {"needed": True, "reason": ""}
+
+
+def test_citation_text_fields_are_always_strings():
+    """render_answer calls .strip() on clause and clause_number: a JSON number
+    there crashed the worker. source_number is not text and stays as sent."""
+    raw = json.dumps({"citations": [{"source_number": 1, "doc_title": "AUP", "section": None,
+                                     "clause": "Installation", "clause_number": 4.7, "quote": "q"}]})
+    c = parse_agent_response(raw)["citations"][0]
+    assert c == {"source_number": 1, "doc_title": "AUP", "section": "",
+                 "clause": "Installation", "clause_number": "4.7", "quote": "q"}
+
+
 def test_malformed_json_falls_back_to_raw():
     raw = '{"answer": "broken"'  # missing closing brace -> invalid JSON
     result = parse_agent_response(raw)
