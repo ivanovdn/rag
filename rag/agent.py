@@ -54,16 +54,18 @@ class ComplianceAnswer(BaseModel):
 # Prompt builder
 # ============================================================
 
-# 571 was measured for the 2350-char prompt; this 2242-char one is shorter, so
-# 571 over-counts (safe for the budget) until Task 6 of plan 2026-12-04
-# re-measures it from paired eval runs. Originally measured against a live
-# qwen3.6 36B at num_ctx 4096 via /api/chat with num_predict=1, reading prompt_eval_count:
-#   this prompt            571 tokens   (the previous one: 1066)
+# Re-measured 2026-12-09 for this 2242-char prompt: 571 - 44 = 527. The 44 is the
+# median paired prompt delta, new prompt minus old, on the same 61 chatbot-test-v2
+# questions (-44 on every one; Phoenix experiments 34 vs 37, see
+# docs/superpowers/specs/2026-12-04-cut-off-answers-results.md). The 571 was
+# measured for the old 2350-char prompt against a live qwen3.6 36B at num_ctx 4096
+# via /api/chat with num_predict=1, reading prompt_eval_count:
+#   that prompt            571 tokens   (the one before it: 1066)
 #   tool schemas             0 tokens   (the previous three: 817)
 #   fixed overhead         571 tokens   (previously 1883 — 46% of the window)
 # Re-measure both constants below if you edit the prompt; the guard in
 # tests/unit/test_llm_config.py pins them to its character count.
-FIXED_OVERHEAD_TOKENS = 571
+FIXED_OVERHEAD_TOKENS = 527
 # Largest source payload observed in Phoenix: a 2091-token prompt on 2026-11-12
 # minus FIXED_OVERHEAD_TOKENS (~1520), rounded up. Was 1300 (stale).
 MAX_SOURCE_TOKENS = 1600
