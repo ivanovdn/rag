@@ -20,7 +20,7 @@ def parse_agent_response(raw_response: str) -> dict:
             return {
                 "answer": answer_from_citations(citations),
                 "citations": citations,
-                "escalation": parsed.get("escalation", {"needed": False, "reason": ""}),
+                "escalation": _clean_escalation(parsed.get("escalation")),
                 "parse_success": True,
                 "raw_response": raw,
             }
@@ -48,9 +48,32 @@ def _clean_citations(value) -> list:
     if not isinstance(value, list):
         return []
     return [
-        c for c in value
-        if isinstance(c, dict) and (str(c.get("doc_title") or "").strip() or str(c.get("quote") or "").strip())
+        {k: _text(v) if k in _TEXT_FIELDS else v for k, v in c.items()}
+        for c in value
+        if isinstance(c, dict) and (_text(c.get("doc_title")).strip() or _text(c.get("quote")).strip())
     ]
+
+
+# The citation fields the renderer and the evaluators treat as text (.strip(),
+# .lower()). A JSON number there (clause_number 4.7) crashed render_answer.
+_TEXT_FIELDS = ("doc_title", "section", "clause", "clause_number", "quote")
+
+
+def _text(value) -> str:
+    return "" if value is None else str(value)
+
+
+def _clean_escalation(value) -> dict:
+    """Always an object: bot._answer and eval call .get("needed") on it, so a
+    null escalation crashed the worker whatever the reply cited. A bare boolean
+    keeps its meaning; anything else (null, a string, a list) means not needed,
+    and the citations alone then decide between answered and ungrounded.
+    """
+    if isinstance(value, dict):
+        return value
+    if isinstance(value, bool):
+        return {"needed": value, "reason": ""}
+    return {"needed": False, "reason": ""}
 
 
 def answer_from_citations(citations: list) -> str:

@@ -294,3 +294,24 @@ def test_a_reply_citing_only_junk_is_ungrounded_not_a_crash(monkeypatch, tmp_pat
 
     assert outcome == "escalated_ungrounded"
     assert "I couldn't find a policy that answers this." in html
+
+
+def test_a_reply_with_a_null_escalation_is_answered_from_its_citations(monkeypatch, tmp_path):
+    result = parse_agent_response(
+        '{"citations": [{"doc_title": "AUP", "section": "Use", "clause": "", "clause_number": "4.7", "quote": "q"}], '
+        '"escalation": null}'
+    )
+    _, outcome = _sent(monkeypatch, tmp_path, result)
+
+    assert outcome == "answered"
+
+
+def test_a_numeric_clause_number_renders_instead_of_crashing(monkeypatch, tmp_path):
+    result = parse_agent_response(
+        '{"citations": [{"doc_title": "AUP", "section": "Software", "clause": "Installation", "clause_number": 4.7, '
+        '"quote": "Only IT may install software."}], "escalation": {"needed": false, "reason": ""}}'
+    )
+    html, outcome = _sent(monkeypatch, tmp_path, result)
+
+    assert outcome == "answered"
+    assert "<b>Clause 4.7:</b> Installation" in html
