@@ -1,6 +1,6 @@
 # Compliance Q&A Bot
 
-An internal **Microsoft Teams bot** that answers employee compliance questions strictly from approved policy documents. If no policy applies, it escalates to the Compliance team with full context.
+An internal **Microsoft Teams bot** that answers employee compliance questions strictly from approved policy documents. If no policy applies, it says so and points the user to the Compliance team (nothing is forwarded yet).
 
 Everything runs on **self-hosted models** — no cloud APIs, no data leaves your infrastructure.
 

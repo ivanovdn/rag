@@ -15,7 +15,7 @@ instant, fixed reply.
 Why this matters:
 
 - A "hi" or an off-topic message no longer triggers a slow (~10–30 second) policy lookup.
-- Off-topic messages no longer risk being forwarded to the Compliance team as if they were
+- Off-topic messages no longer get a "no policy answers this" reply as if they were
   unanswerable compliance questions.
 - Every decision is **recorded for audit**: the exact message, the kind the bot chose, and how
   confident it was.
@@ -39,7 +39,7 @@ Something an internal company policy could actually answer.
   `Does the company sell my personal data?`
 - **What the bot replies:** it searches the approved policies and answers by pointing to the
   exact policy, section, and clause (quoting the text). If no policy covers the question, it
-  escalates to the Compliance team. *This is the only kind that searches.*
+  says so and suggests rephrasing or contacting the Compliance team. *This is the only kind that searches.*
 
 ### 3. Off-topic (out of scope)
 A real request, but not something company policy covers.
@@ -103,7 +103,7 @@ These outages are also recorded, so the team can see exactly when a backend was 
 | You send… | Bot does… |
 |---|---|
 | a greeting | shows the welcome — no search |
-| a real policy question | searches and quotes the policy (or escalates if none applies) |
+| a real policy question | searches and quotes the policy (or says no policy answers it) |
 | an off-topic message | replies "I only answer company-policy questions" — no search |
 | unreadable text | asks you to retype — no search |
 | anything, while a backend is down | retries, then "temporarily unavailable — try again" |

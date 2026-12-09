@@ -135,15 +135,17 @@ def render_answer(result: dict) -> str:
     return "\n".join(parts)
 
 
-def render_escalation(question: str, result: dict) -> str:
-    """Render an escalation response."""
-    reason = result.get("escalation", {}).get("reason", "No relevant policy found.")
+def render_escalation(question: str) -> str:
+    """Render the no-policy reply for every escalation outcome.
+
+    Claims no forwarding: email escalation is not built (owner, 2026-12-09). Shows
+    no reason: the model's escalation.reason is an internal note ("The user is
+    asking…", "Source 1 mentions…"); it stays in the trace, not in the reply.
+    """
     return (
-        "<p><b>Escalated to Compliance Team</b></p>"
+        "<p><b>I couldn't find a policy that answers this.</b></p>"
         f"<p><b>Question:</b> {question}</p>"
-        f"<p><b>Reason:</b> {reason}</p>"
-        "<p>Your question has been forwarded to the Compliance team. "
-        "They will follow up with you directly.</p>"
+        "<p>Try rephrasing your question, or contact the Compliance team directly.</p>"
     )
 
 
