@@ -697,6 +697,15 @@ PYTHONPATH=. python scripts/parse_coverage.py
 The `corpus` tests require the gitignored `policies/*.docx` and **auto-skip**
 when they're absent (e.g. on CI or a fresh checkout).
 
+The `live_llm` tests (`tests/live/`) send real messages to the router model and
+are **opt-in**: without `LIVE_LLM=1` they skip without any network call, whatever
+`-m` you pass. They call whatever LLM `.env` points at — with
+`USE_REMOTE_OLLAMA=true` that is the shared Spark host, so run them only on purpose:
+
+```bash
+LIVE_LLM=1 PYTHONPATH=. pytest -m live_llm
+```
+
 ### Manual: transient-infra resilience
 
 Confirm a down backend yields a clean "unavailable" notice (not an escalation,
