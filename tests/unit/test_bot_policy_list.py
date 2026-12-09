@@ -137,3 +137,10 @@ def test_a_check_below_the_floor_answers_normally(monkeypatch, teams_bot):
     _mode(monkeypatch, "on"); _check(monkeypatch, ListKind.ALL, confidence=0.5)
     teams_bot._answer("chat1", "policies?")
     assert teams_bot.rag_calls and teams_bot.list_checks[0]["kind"] == "none"
+
+
+def test_the_record_keeps_the_models_own_kind_when_the_floor_overrides_it(monkeypatch, teams_bot):
+    _mode(monkeypatch, "watch"); _check(monkeypatch, ListKind.ALL, confidence=0.7)
+    teams_bot._answer("chat1", "policies?")
+    rec = teams_bot.list_checks[0]
+    assert (rec["kind"], rec["model_kind"], rec["fallback"]) == ("none", "all", True)

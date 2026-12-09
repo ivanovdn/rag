@@ -92,7 +92,8 @@ SYNTHETIC_RULE_QUESTIONS: tuple[str, ...] = (
     "Give me a list of the steps to report a data breach",
 )
 
-Check = Callable[[str], tuple[str, float, str]]  # message -> (kind, confidence, topic)
+# message -> (resolved kind, confidence, topic, the model's own kind)
+Check = Callable[[str], tuple[str, float, str, str]]
 
 
 def _graphql(phoenix_url: str, query: str) -> dict:
@@ -168,20 +169,40 @@ def in_scope_messages(rows: list[dict]) -> list[str]:
     return [r["message"] for r in ordered if r["category"] == "in_scope"]
 
 
+def _distinct(messages: Iterable[str]) -> Iterable[str]:
+    seen = set()
+    for message in messages:
+        if message not in seen:
+            seen.add(message)
+            yield message
+
+
 def find_catches(messages: Iterable[str], check: Check) -> list[tuple[str, str, float, str]]:
     """(message, kind, confidence, topic) for each distinct message not resolved to none.
 
     In input order, one check() call per distinct message.
     """
-    catches, seen = [], set()
-    for message in messages:
-        if message in seen:
-            continue
-        seen.add(message)
-        kind, confidence, topic = check(message)
+    catches = []
+    for message in _distinct(messages):
+        kind, confidence, topic, _ = check(message)
         if kind != "none":
             catches.append((message, kind, confidence, topic))
     return catches
+
+
+def find_below_floor(messages: Iterable[str], check: Check) -> list[tuple[str, str, float, str]]:
+    """(message, the model's kind, confidence, topic) for each distinct message the model
+    gave a list kind that resolved to none: under the floor, or a topic with no subject.
+
+    The near misses. A list ask here is a floor problem, not a prompt problem; a rule
+    question here is how close rules 1 and 2 came to failing.
+    """
+    below = []
+    for message in _distinct(messages):
+        kind, confidence, topic, model_kind = check(message)
+        if kind == "none" and model_kind != "none":
+            below.append((message, model_kind, confidence, topic))
+    return below
 
 
 def synthetic_report(
@@ -200,6 +221,13 @@ def synthetic_report(
 
 def _catch_line(message: str, kind: str, confidence: float, topic: str) -> str:
     return f"{kind:<5} {confidence:.2f}  {topic!r:<28} {message[:90]!r}"
+
+
+def _print_below_floor(messages: Iterable[str], check: Check) -> None:
+    below = find_below_floor(messages, check)
+    print(f"below the floor (the model's kind, resolved to none): {len(below)}")
+    for message, model_kind, confidence, topic in below:
+        print(f"  {_catch_line(message, model_kind, confidence, topic)}")
 
 
 def _print_topic_preview(message: str) -> None:
@@ -231,12 +259,12 @@ def main() -> None:
     ]
 
     # One LLM call per distinct message across every source.
-    results: dict[str, tuple[str, float, str]] = {}
+    results: dict[str, tuple[str, float, str, str]] = {}
 
-    def check(message: str) -> tuple[str, float, str]:
+    def check(message: str) -> tuple[str, float, str, str]:
         if message not in results:
             raw = check_list(message)
-            results[message] = (resolve_list(raw, args.floor).value, raw.confidence, raw.topic)
+            results[message] = (resolve_list(raw, args.floor).value, raw.confidence, raw.topic, raw.kind.value)
         return results[message]
 
     print(f"list-check floor: {args.floor}  topic floor (POLICY_LIST_TOPIC_MIN_SCORE): "
@@ -249,6 +277,7 @@ def main() -> None:
         print(_catch_line(message, kind, confidence, topic))
         if kind == "topic":
             _print_topic_preview(message)
+    _print_below_floor(real, check)
 
     # 2. Eval datasets (rule 1).
     for name, questions in datasets:
@@ -257,6 +286,7 @@ def main() -> None:
         for message, kind, confidence, topic in caught:
             print(_catch_line(message, kind, confidence, topic))
         print(f"eval catches: {len(caught)} (rule: 0)")
+        _print_below_floor(questions, check)
 
     # 3. Synthetic phrasings (rule 4), then the topic previews (rule 5).
     right, total, missed, rules_caught = synthetic_report(SYNTHETIC_LIST_ASKS, SYNTHETIC_RULE_QUESTIONS, check)
@@ -264,14 +294,17 @@ def main() -> None:
     print("\n== synthetic")
     print(f"synthetic list asks caught with the right kind: {right}/{total} (rule: >= 80%)")
     for message in missed:
-        kind, confidence, topic = check(message)
-        print(f"  missed (expected {expected[message]}): {_catch_line(message, kind, confidence, topic)}")
+        kind, confidence, topic, model_kind = check(message)
+        print(f"  missed (expected {expected[message]}, model said {model_kind}): "
+              f"{_catch_line(message, kind, confidence, topic)}")
     print(f"synthetic rule questions caught: {len(rules_caught)} (rule: 0)")
     for message in rules_caught:
-        print(f"  caught: {_catch_line(message, *check(message))}")
+        kind, confidence, topic, _ = check(message)
+        print(f"  caught: {_catch_line(message, kind, confidence, topic)}")
+    _print_below_floor(SYNTHETIC_RULE_QUESTIONS, check)
     print("synthetic topic previews:")
     for message, _ in SYNTHETIC_LIST_ASKS:
-        kind, confidence, topic = check(message)
+        kind, confidence, topic, _ = check(message)
         if kind == "topic":
             print(_catch_line(message, kind, confidence, topic))
             _print_topic_preview(message)

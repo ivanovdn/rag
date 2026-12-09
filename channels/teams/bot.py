@@ -888,6 +888,7 @@ class TeamsBot:
         served = settings.policy_list_mode == "on" and reply is not None
         record_list_check(
             kind=kind.value,
+            model_kind=check.kind.value,
             confidence=check.confidence,
             # As the router's: the safe default overrode the model, or the check failed.
             fallback=(kind != check.kind or check.fallback),

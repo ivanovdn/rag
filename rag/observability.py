@@ -138,6 +138,7 @@ def record_classification(category: str, confidence: float, fallback: bool, mess
 def record_list_check(
     *,
     kind: str,
+    model_kind: str,
     confidence: float,
     fallback: bool,
     topic: str,
@@ -150,6 +151,8 @@ def record_list_check(
     """Emit a Phoenix span for the policy-list check (spec 2026-12-09).
 
     kind: the resolved ListKind value acted on ("none" | "where" | "all" | "topic").
+    model_kind: the kind the model gave. It differs from `kind` when the floor or a
+                blank topic turned it into none -- a floor problem, not a prompt one.
     fallback: True when the safe default (NONE) overrode the model, or the check failed.
     policies: the names the reply listed -- or, in watch mode, would have listed.
     outcome: the reply's outcome, "" when nothing would be sent; served says whether
@@ -159,6 +162,7 @@ def record_list_check(
     tracer = get_tracer()
     with tracer.start_as_current_span("list_check") as span:
         span.set_attribute("list_check.kind", kind)
+        span.set_attribute("list_check.model_kind", model_kind)
         span.set_attribute("list_check.confidence", confidence)
         span.set_attribute("list_check.fallback", fallback)
         span.set_attribute("list_check.topic", topic)

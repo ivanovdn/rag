@@ -42,9 +42,9 @@ def test_record_list_check_records_every_attribute(monkeypatch):
     provider.add_span_processor(SimpleSpanProcessor(exporter))
     monkeypatch.setattr(obs, "get_tracer", lambda: provider.get_tracer("test"))
 
-    obs.record_list_check(kind="topic", confidence=0.91, fallback=False, topic="backups", mode="watch",
+    obs.record_list_check(kind="topic", model_kind="topic", confidence=0.91, fallback=False, topic="backups", mode="watch",
                           policies=["Backup Policy", "Password Policy"], outcome="policy_list", served=False)
-    obs.record_list_check(kind="none", confidence=0.2, fallback=True, topic="", mode="on",
+    obs.record_list_check(kind="none", model_kind="none", confidence=0.2, fallback=True, topic="", mode="on",
                           policies=[], outcome="", served=False, error="")
 
     first, second = exporter.get_finished_spans()
@@ -55,3 +55,18 @@ def test_record_list_check_records_every_attribute(monkeypatch):
     assert tuple(a["list_check.policies"]) == ("Backup Policy", "Password Policy") and a["list_check.policy_count"] == 2
     assert (a["list_check.outcome"], a["list_check.served"], a["list_check.error"]) == ("policy_list", False, "")
     assert second.attributes["list_check.policy_count"] == 0
+
+
+def test_record_list_check_keeps_the_models_own_kind_beside_the_resolved_one(monkeypatch):
+    """The floor turning a list kind into none must stay visible: it is how a watch-week
+    reader tells a floor problem from a prompt problem."""
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    monkeypatch.setattr(obs, "get_tracer", lambda: provider.get_tracer("test"))
+
+    obs.record_list_check(kind="none", model_kind="all", confidence=0.7, fallback=True, topic="", mode="watch",
+                          policies=[], outcome="", served=False)
+
+    (span,) = exporter.get_finished_spans()
+    assert (span.attributes["list_check.kind"], span.attributes["list_check.model_kind"]) == ("none", "all")
