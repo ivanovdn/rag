@@ -1,0 +1,106 @@
+import logging
+
+import httpx
+import pytest
+
+from rag.policy_list import (
+    LIST_CHECK_PROMPT,
+    ListCheck,
+    ListKind,
+    _parse_check,
+    check_list,
+    resolve_list,
+)
+
+
+class _FakeMsg:
+    def __init__(self, content):
+        self.content = content
+
+
+class _FakeResp:
+    def __init__(self, content):
+        self.message = _FakeMsg(content)
+
+
+class _FakeLLM:
+    def __init__(self, content=None, exc=None):
+        self._content, self._exc = content, exc
+        self.messages = None
+
+    def chat(self, messages):
+        self.messages = messages
+        if self._exc is not None:
+            raise self._exc
+        return _FakeResp(self._content)
+
+
+# --- resolve_list: the floor and the fallback --------------------------------------
+
+
+@pytest.mark.parametrize("kind", list(ListKind))
+def test_below_the_floor_is_none(kind):
+    assert resolve_list(ListCheck(kind=kind, topic="x", confidence=0.79), 0.8) == ListKind.NONE
+
+
+def test_a_fallback_is_none_whatever_its_confidence():
+    assert resolve_list(ListCheck(kind=ListKind.ALL, confidence=0.99, fallback=True), 0.8) == ListKind.NONE
+
+
+def test_a_topic_without_a_subject_is_none():
+    assert resolve_list(ListCheck(kind=ListKind.TOPIC, topic="  ", confidence=0.95), 0.8) == ListKind.NONE
+
+
+def test_at_or_above_the_floor_the_kind_passes_through():
+    assert resolve_list(ListCheck(kind=ListKind.WHERE, confidence=0.8), 0.8) == ListKind.WHERE
+    assert resolve_list(ListCheck(kind=ListKind.TOPIC, topic="backups", confidence=0.9), 0.8) == ListKind.TOPIC
+
+
+# --- _parse_check --------------------------------------------------------------------
+
+
+def test_parse_plain_and_fenced_json():
+    assert _parse_check('{"kind": "all", "topic": "", "confidence": 0.9}') == ListCheck(kind=ListKind.ALL, confidence=0.9)
+    assert _parse_check('```json\n{"kind": "topic", "topic": "backups", "confidence": 0.85}\n```').topic == "backups"
+
+
+def test_a_null_or_missing_topic_parses_to_empty():
+    assert _parse_check('{"kind": "topic", "topic": null, "confidence": 0.9}').topic == ""
+    assert _parse_check('{"kind": "where", "confidence": 0.9}').topic == ""
+
+
+@pytest.mark.parametrize("raw", [
+    '{"kind": "list", "topic": "", "confidence": 0.9}',   # unknown kind
+    '{"kind": "all", "topic": ""}',                       # no confidence
+    '{"kind": "topic", "topic": 5, "confidence": 0.9}',   # topic not a string
+    '{"kind": "all", "topic": "", "confidence": "high"}',
+    "I think they want the list",
+    '["all"]',
+])
+def test_anything_else_does_not_parse(raw):
+    assert _parse_check(raw) is None
+
+
+# --- check_list: one plain chat call, never raises -----------------------------------
+
+
+def test_check_sends_the_prompt_and_the_message_and_returns_the_parse(monkeypatch):
+    llm = _FakeLLM(content='{"kind": "where", "topic": "", "confidence": 0.93}')
+    monkeypatch.setattr("rag.policy_list.get_llm", lambda model=None: llm)
+    check = check_list("where are the policy files")
+    assert check == ListCheck(kind=ListKind.WHERE, confidence=0.93)
+    system, user = llm.messages
+    assert system.content == LIST_CHECK_PROMPT and user.content == "where are the policy files"
+
+
+def test_unparseable_output_falls_back_to_none(monkeypatch):
+    monkeypatch.setattr("rag.policy_list.get_llm", lambda model=None: _FakeLLM(content="sure!"))
+    assert check_list("x") == ListCheck(kind=ListKind.NONE, confidence=0.0, fallback=True)
+
+
+def test_an_llm_failure_falls_back_to_none_and_warns(monkeypatch, caplog):
+    monkeypatch.setattr("rag.resilience.time.sleep", lambda s: None)
+    monkeypatch.setattr("rag.policy_list.get_llm", lambda model=None: _FakeLLM(exc=httpx.ConnectError("down")))
+    with caplog.at_level(logging.WARNING, logger="rag.policy_list"):
+        assert check_list("x").fallback is True
+    assert any(r.levelname == "WARNING" for r in caplog.records)

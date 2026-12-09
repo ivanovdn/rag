@@ -17,6 +17,7 @@ import eval.run_experiment as rx
 import rag.agent as agent
 import rag.model_digest as md
 import rag.query_rewrite as qr
+import rag.policy_list as policy_list
 import rag.reranker as rr
 import rag.router as router
 import rag.run_identity as ri
@@ -67,6 +68,13 @@ def test_the_router_prompt_has_its_own_hash(monkeypatch):
     monkeypatch.setattr(router, "ROUTER_SYSTEM_PROMPT", router.ROUTER_SYSTEM_PROMPT + "x")
     assert ri.router_prompt_sha12() != before
     assert "router_prompt_sha12" not in ri.prompt_identity()  # eval never runs the router
+
+
+def test_the_list_check_prompt_has_its_own_hash(monkeypatch):
+    before = ri.list_check_prompt_sha12()
+    monkeypatch.setattr(policy_list, "LIST_CHECK_PROMPT", policy_list.LIST_CHECK_PROMPT + " ")
+    assert ri.list_check_prompt_sha12() != before
+    assert "list_check_prompt_sha12" not in ri.prompt_identity()  # eval never runs it
 
 
 # --- the model digest ------------------------------------------------------------

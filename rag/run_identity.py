@@ -17,6 +17,7 @@ microseconds next to a multi-second answer.
 import hashlib
 
 import rag.agent as agent
+import rag.policy_list as policy_list
 import rag.query_rewrite as query_rewrite
 import rag.reranker as reranker
 import rag.router as router
@@ -114,6 +115,10 @@ def reranker_identity() -> dict[str, str]:
 
 def router_prompt_sha12() -> str:
     return sha12(router.ROUTER_SYSTEM_PROMPT)
+
+
+def list_check_prompt_sha12() -> str:
+    return sha12(policy_list.LIST_CHECK_PROMPT)
 
 
 def llm_digest12() -> str:
