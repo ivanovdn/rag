@@ -322,7 +322,7 @@ def test_a_failed_reply_send_reports_not_delivered(monkeypatch, qbot):
 
     def _send(chat_id, text, content_type="html", retry=False):
         qbot._sent.append(text)
-        return None  # the one combined send fails
+        return None  # the reply send fails
 
     monkeypatch.setattr(qbot, "_send_message", _send)
 

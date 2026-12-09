@@ -259,10 +259,10 @@ _FAILED_OUTCOMES = frozenset({"unavailable", "escalated_parse_failure", "escalat
 def _finish_request_span(span, meta: dict, outcome: str, html: str, delivered: bool) -> None:
     """Fill the root span's Phoenix columns: output, metadata, status.
 
-    output is the reply as the user read it, without the rating prompt appended
-    to it. Called after the send, so `delivered` is known. Never called on an
-    exception: start_as_current_span marks those ERROR itself, and an OK set
-    here first would make that ERROR a no-op (OTel treats OK as final).
+    output is exactly the reply sent, as plain text. Called after the send, so
+    `delivered` is known. Never called on an exception: start_as_current_span
+    marks those ERROR itself, and an OK set here first would make that ERROR a
+    no-op (OTel treats OK as final).
     """
     # Deferred: observability-first, like _answer's imports.
     from openinference.semconv.trace import OpenInferenceMimeTypeValues, SpanAttributes
@@ -595,8 +595,8 @@ class TeamsBot:
         the steady state — a quiet chat's newest teams_messages_page_size messages
         already reach back past last_check — but two things make a burst of more
         than N messages in one chat ordinary rather than exotic: the idle interval
-        is up to teams_idle_poll_interval seconds, and the bot itself posts 3
-        replies (ack, answer, rating prompt) into the same chat per question. A
+        is up to teams_idle_poll_interval seconds, and the bot itself posts 2
+        replies (ack, answer) into the same chat per question. A
         fixed small page then silently drops the oldest messages in the burst, and
         also breaks restart re-delivery: a message correctly held in-flight and
         rewound in the persisted watermark becomes unfetchable once enough newer
@@ -798,7 +798,7 @@ class TeamsBot:
         }
 
     def _reply(self, span, meta, chat_id, outcome, html, log, retry=False):
-        """Send one of _answer's fixed replies (no rating prompt) and close the
+        """Send one of _answer's fixed replies and close the
         root span with it. `log` is the "[worker] ..." success line."""
         span.set_attribute("compliance_request.outcome", outcome)
         sent = bool(self._send_message(chat_id, html, retry=retry))
@@ -887,7 +887,7 @@ class TeamsBot:
 
             result = _run_rag(text)
 
-            # Transient backend failure — not an answer, not an escalation; no rating prompt.
+            # Transient backend failure — not an answer, not an escalation.
             if result.get("status") == "unavailable":
                 return self._reply(span, meta, chat_id, "unavailable", render_unavailable(),
                                    "Unavailable notice sent", retry=True)

@@ -31,7 +31,7 @@ def html_to_text(text: str) -> str:
     """Teams HTML as plain text that keeps its line structure.
 
     For the Phoenix output column: strip_html flattens everything onto one line,
-    which suits matching a rating but makes a five-citation answer unreadable.
+    which suits matching a command but makes a five-citation answer unreadable.
     """
     if not text:
         return ""

@@ -179,7 +179,7 @@ class TokenRefresher:
     def get_access_token(self):
         """Get access token, refreshing only if expired.
 
-        Thread-safe: the poll thread (chat list, acks, ratings) and the RAG worker
+        Thread-safe: the poll thread (chat list, acks, commands) and the RAG worker
         (answers) both call this. Without the lock, two threads that see an expired
         token refresh twice and can interleave the refresh_token.json rewrite.
         """
