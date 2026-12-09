@@ -232,6 +232,23 @@ class Settings(BaseSettings):
     router_llm_model: str = ""            # classifier model override; empty -> main LLM
     router_confidence_floor: float = 0.6  # below this -> safe default IN_SCOPE
 
+    # Policy-list questions (docs/superpowers/specs/2026-12-09-policy-list-design.md):
+    # a second check after the router, on in_scope messages only.
+    policy_list_mode: Literal["off", "watch", "on"] = "off"
+    policy_list_confidence_floor: float = 0.8  # below this -> none, the normal answer
+    policies_page_url: str = ""                # the link in list replies; blank -> no link line
+    policy_list_topic_min_score: float = 0.2   # a topic list's own rerank floor, not RERANKER_MIN_SCORE
+
+    @property
+    def policy_list_runs(self) -> bool:
+        """Whether the policy-list check runs at all.
+
+        It needs the router's `in_scope` decision, so ROUTER_ENABLED=false turns
+        it off too, whatever POLICY_LIST_MODE says. Defined here because
+        `_INERT_WHEN` below and channels/teams/bot.py ask the same question.
+        """
+        return self.router_enabled and self.policy_list_mode != "off"
+
     # Chunking
     chunk_min_tokens: int = 50
     chunk_max_tokens: int = 400
@@ -427,6 +444,31 @@ _INERT_WHEN: tuple[tuple[str, Callable[["Settings"], bool], str], ...] = (
         "RERANKER_DOC_HEADER",
         lambda s: not s.reranker_enabled,
         "it changes what the reranker scores, and RERANKER_ENABLED is off.",
+    ),
+    (
+        "POLICY_LIST_MODE",
+        lambda s: not s.router_enabled,
+        "the list check runs only on messages the router classified, and "
+        "ROUTER_ENABLED is off.",
+    ),
+    (
+        "POLICY_LIST_CONFIDENCE_FLOOR",
+        lambda s: not s.policy_list_runs,
+        "it is the list check's confidence floor, and the list check does not "
+        "run (POLICY_LIST_MODE is off, or ROUTER_ENABLED is off).",
+    ),
+    (
+        "POLICIES_PAGE_URL",
+        lambda s: not s.policy_list_runs,
+        "it is the link in policy-list replies, and the list check does not "
+        "run (POLICY_LIST_MODE is off, or ROUTER_ENABLED is off).",
+    ),
+    (
+        "POLICY_LIST_TOPIC_MIN_SCORE",
+        lambda s: not s.policy_list_runs or not s.reranker_enabled,
+        "it is the lowest rerank score a topic list keeps, and either the list "
+        "check does not run (POLICY_LIST_MODE is off, or ROUTER_ENABLED is off) "
+        "or RERANKER_ENABLED is off, so there are no scores.",
     ),
 )
 
