@@ -41,15 +41,15 @@ def _no_check(monkeypatch):
 
 def test_off_never_runs_the_list_check(monkeypatch, teams_bot):
     _mode(monkeypatch, "off"); _no_check(monkeypatch)
-    teams_bot._answer("chat1", "Which policies can you share?")
-    assert teams_bot.rag_calls == ["Which policies can you share?"]
+    teams_bot._answer("chat1", "Got a list of the policies for me?")
+    assert teams_bot.rag_calls == ["Got a list of the policies for me?"]
     assert "list_kind" not in teams_bot.finished[0][0]
 
 
 def test_the_router_kill_switch_also_skips_the_list_check(monkeypatch, teams_bot):
     _mode(monkeypatch, "on"); _no_check(monkeypatch)
     monkeypatch.setattr(bot.settings, "router_enabled", False)
-    teams_bot._answer("chat1", "Which policies can you share?")
+    teams_bot._answer("chat1", "Got a list of the policies for me?")
     assert teams_bot.rag_calls
 
 
