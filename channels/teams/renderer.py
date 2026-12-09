@@ -4,6 +4,9 @@ Takes ComplianceAnswer dicts from the RAG pipeline and renders
 Teams-compatible HTML.
 """
 
+import html
+from collections.abc import Sequence
+
 
 # The greeting reply. The how-to is not here: a greeting already got an ack
 # carrying it (see ACK_HTML).
@@ -155,4 +158,71 @@ def render_error(question: str, error: str) -> str:
         f"<p><b>Question:</b> {question}</p>"
         f"<p>{error}</p>"
         "<p>Please try again or contact the Compliance team directly.</p>"
+    )
+
+
+# --- Policy-list replies (docs/superpowers/specs/2026-12-09-policy-list-design.md) ---
+# Built in code from the collection's titles: the model never writes a list.
+# Editable: reword freely; it must stay valid Teams-limited HTML. Every inserted
+# value is escaped -- titles contain "&", the topic comes from the model, and the
+# URL goes inside an attribute.
+
+# Last in every list reply.
+ASK_SPECIFIC_HTML = "<p>Ask me a specific question and I'll quote the exact clause.</p>"
+
+# The topic is the model's words; a long one is cut so the header stays one line.
+_TOPIC_MAX_CHARS = 60
+
+
+def _text(value: str) -> str:
+    return html.escape(value, quote=False)
+
+
+def _link_html(url: str) -> str:
+    """The policies-page line, or nothing while POLICIES_PAGE_URL is blank."""
+    if not url:
+        return ""
+    return (
+        "<p>All company policies are published on the "
+        f'<a href="{html.escape(url, quote=True)}">policies page</a>.</p>'
+    )
+
+
+def _topic_html(topic: str) -> str:
+    topic = " ".join(topic.split())
+    if len(topic) > _TOPIC_MAX_CHARS:
+        topic = topic[: _TOPIC_MAX_CHARS - 1] + "…"
+    return _text(topic)
+
+
+def render_policy_location(url: str) -> str:
+    """Where the policies are published."""
+    return "<p><b>📚 Company policies</b></p>" + _link_html(url) + ASK_SPECIFIC_HTML
+
+
+def render_policy_overview(groups: list[tuple[str, list[str]]], url: str) -> str:
+    """Every policy, grouped by topic; the count is the number of names listed."""
+    count = sum(len(names) for _, names in groups)
+    parts = [f"<p><b>📚 Company policies ({count})</b></p>", _link_html(url)]
+    for group, names in groups:
+        parts.append(f"<p><b>{_text(group)}</b><br>{', '.join(_text(n) for n in names)}</p>")
+    parts.append(ASK_SPECIFIC_HTML)
+    return "".join(parts)
+
+
+def render_policy_topic(topic: str, names: Sequence[str], url: str) -> str:
+    """The policies most related to a topic, best first."""
+    items = "".join(f"<li>{_text(name)}</li>" for name in names)
+    return (
+        f"<p><b>Policies most related to “{_topic_html(topic)}”:</b></p>"
+        f"<ul>{items}</ul>" + _link_html(url) + ASK_SPECIFIC_HTML
+    )
+
+
+def render_policy_topic_empty(topic: str, url: str) -> str:
+    """No policy cleared the search for a topic."""
+    return (
+        f"<p><b>I couldn't find policies on “{_topic_html(topic)}”.</b></p>"
+        "<p>Ask me <i>which policies do you have?</i> to see them all.</p>"
+        + _link_html(url) + ASK_SPECIFIC_HTML
     )

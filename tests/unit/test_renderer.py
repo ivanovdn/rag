@@ -1,6 +1,17 @@
+import re
+
 import pytest
 
-from channels.teams.renderer import render_answer, render_escalation, render_error
+from channels.teams.renderer import (
+    ASK_SPECIFIC_HTML,
+    render_answer,
+    render_error,
+    render_escalation,
+    render_policy_location,
+    render_policy_overview,
+    render_policy_topic,
+    render_policy_topic_empty,
+)
 
 
 def test_render_answer_no_citations_raises():
@@ -134,3 +145,41 @@ def test_ack_carries_the_how_to():
     assert "Lookups take ~10–30 seconds." in HOW_TO_HTML
     assert "30–60" not in ACK_HTML
     assert "<div" not in ACK_HTML  # Teams-safe tags only
+
+
+# --- policy-list replies (spec 2026-12-09) -------------------------------------------
+
+URL = "https://example.test/policies?a=1&b=2"
+
+
+def test_the_link_line_escapes_the_url_and_is_left_out_without_one():
+    assert '<a href="https://example.test/policies?a=1&amp;b=2">policies page</a>' in render_policy_location(URL)
+    assert "<a " not in render_policy_topic("backups", ["Backup Policy"], "")
+
+
+def test_every_list_reply_ends_with_the_ask_line_and_uses_only_teams_tags():
+    for reply in (render_policy_location(URL),
+                  render_policy_overview([("IT and security", ["Backup Policy"])], URL),
+                  render_policy_topic("backups", ["Backup Policy"], URL),
+                  render_policy_topic_empty("backups", URL)):
+        assert reply.endswith(ASK_SPECIFIC_HTML)
+        assert set(re.findall(r"</?([a-z]+)", reply)) <= {"p", "b", "i", "ul", "li", "br", "a"}
+
+
+def test_the_overview_counts_and_escapes_the_names():
+    reply = render_policy_overview([("Ethics", ["Code of Ethics & Conduct"]),
+                                    ("IT and security", ["Backup Policy", "Password Policy"])], "")
+    assert "<p><b>📚 Company policies (3)</b></p>" in reply
+    assert "<p><b>Ethics</b><br>Code of Ethics &amp; Conduct</p>" in reply
+    assert "<p><b>IT and security</b><br>Backup Policy, Password Policy</p>" in reply
+
+
+def test_the_topic_reply_escapes_and_shortens_the_topic():
+    reply = render_policy_topic("<script>" + "x" * 80, ["A & B Policy"], "")
+    assert "<script>" not in reply and "&lt;script&gt;" + "x" * 51 + "…" in reply
+    assert "x" * 52 not in reply
+    assert "<li>A &amp; B Policy</li>" in reply
+
+
+def test_the_empty_topic_reply_names_the_topic():
+    assert "<p><b>I couldn't find policies on “backups”.</b></p>" in render_policy_topic_empty("backups", "")
