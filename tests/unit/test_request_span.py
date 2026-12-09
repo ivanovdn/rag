@@ -21,6 +21,7 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 from opentelemetry.trace import StatusCode
 
 import channels.teams.bot as bot_mod
+from channels.teams.utils import html_to_text
 import rag.agent as agent_mod
 import rag.embeddings as embeddings_mod
 import rag.observability as observability_mod
@@ -66,7 +67,6 @@ def teams_bot(monkeypatch, tmp_path):
         "_send_message",
         lambda chat_id, text, content_type="html", retry=False: sent.append(text) or True,
     )
-    bot_mod._pending_ratings.clear()
     b._sent = sent
     return b
 
@@ -356,17 +356,12 @@ def test_root_span_groups_by_chat_and_names_the_sender(monkeypatch, request_span
     assert attrs["user.id"] == "Ann"
 
 
-def test_root_span_output_is_the_reply_without_the_rating_prompt(monkeypatch, request_span_tracer, teams_bot):
+def test_root_span_output_is_exactly_the_reply_sent(monkeypatch, request_span_tracer, teams_bot):
     _tracer, exporter = request_span_tracer
     _rag_returns(monkeypatch, _CITED)
-
     teams_bot._answer("chat1", "Can I install software?", "Ann")
-
-    output = _root(exporter).attributes["output.value"]
-    assert "📄 AUP" in output
-    assert '"Only IT installs software."' in output
-    assert "Was this helpful" in teams_bot._sent[0]  # the user did get the prompt...
-    assert "Was this helpful" not in output           # ...but the output column does not show it
+    assert _root(exporter).attributes["output.value"] == html_to_text(teams_bot._sent[0])
+    assert "Was this helpful" not in teams_bot._sent[0]
 
 
 def test_root_span_status_is_ok_for_an_answer(monkeypatch, request_span_tracer, teams_bot):

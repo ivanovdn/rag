@@ -231,74 +231,19 @@ This same command is also the **recovery** procedure if `channels/teams/data/ref
 PYTHONPATH=. python scripts/start_teams_bot.py
 ```
 
-Send a message in Teams to the bot user. The bot replies with the answer + a rating prompt (`-1`, `0`, `1`, `2`).
+Send a message in Teams to the bot user. The bot acknowledges it, then replies with the answer.
 
-### Rating values
+### Ratings collected before 2026-12-09
 
-- **-1** — bot answered, but should have been escalated
-- **0** — wrong
-- **1** — partially correct
-- **2** — correct
-
-Detection rule: `message.strip()` must equal exactly `"-1"`, `"0"`, `"1"`, or `"2"`. Anything else (sentences, typos, Cyrillic) is treated as a new question.
-
-### Feedback storage
-
-Each rating saves to BOTH:
-- `channels/teams/data/feedback.jsonl` (append-only, easy to load with pandas)
-- `channels/teams/data/feedback.db` (SQLite with indexes on `rating`, `timestamp`)
-
-Both gitignored.
-
-### Inspecting feedback
-
-#### Local (running bot via `python scripts/start_teams_bot.py`)
-
-Files are directly in `channels/teams/data/`:
+Until 2026-12-09 the bot asked users to rate each answer: `-1` should have been escalated, `0` wrong, `1` partially, `2` correct. The ratings were removed then. The rows collected stay in `channels/teams/data/feedback.jsonl` and `feedback.db`, gitignored. They contain employee display names, so keep them out of docs and tickets. Nothing writes to them any more. Count by rating:
 
 ```bash
-# Tail the JSONL
-tail -f channels/teams/data/feedback.jsonl
-
-# Pretty-print
-cat channels/teams/data/feedback.jsonl | jq .
-
-# Query SQLite — count by rating
 sqlite3 channels/teams/data/feedback.db "SELECT rating, COUNT(*) FROM feedback GROUP BY rating;"
-
-# Recent entries
-sqlite3 -header -column channels/teams/data/feedback.db \
-  "SELECT id, rating, user, substr(question, 1, 50) AS q, timestamp FROM feedback ORDER BY timestamp DESC LIMIT 10;"
-
-# Bad ratings only (for review)
-sqlite3 channels/teams/data/feedback.db \
-  "SELECT timestamp, rating, question, answer FROM feedback WHERE rating <= 0;"
 ```
 
-Or via Python:
+### Data folder
 
-```bash
-python -c "
-from channels.teams.feedback import load_feedback_db
-import json
-for r in load_feedback_db()[:10]:
-    print(json.dumps({'rating': r['rating'], 'user': r['user'], 'q': r['question'][:60]}))
-"
-```
-
-#### Docker (with bind mount)
-
-`docker-compose-remote.yml` mounts `./channels/teams/data` as a **bind mount** — feedback files appear directly on the host in the project folder. Same commands above work, plus:
-
-```bash
-# Tail logs while file updates live in the IDE
-tail -f channels/teams/data/feedback.jsonl
-
-# Or exec into the container if needed
-docker compose -f docker-compose-remote.yml exec bot \
-  sqlite3 channels/teams/data/feedback.db \
-  "SELECT rating, COUNT(*) FROM feedback GROUP BY rating;"
-```
+`docker-compose-remote.yml` mounts `./channels/teams/data` as a **bind mount**. The refresh token, the bot state and the old feedback files appear directly on the host in the project folder.
 
 #### Migrating from named volume to bind mount
 
@@ -564,7 +509,7 @@ The compose file runs:
 - **phoenix** container — observability, healthchecked
 
 Volumes:
-- **`./channels/teams/data` → `/app/channels/teams/data`** (bind mount — feedback DB, refresh token, bot state appear directly in the project folder so you can read them in your IDE)
+- **`./channels/teams/data` → `/app/channels/teams/data`** (bind mount — refresh token, bot state and the pre-2026-12-09 feedback files appear directly in the project folder so you can read them in your IDE)
 - `phoenix_data` (named) → `/data` (traces)
 
 `.env` is mounted via `env_file:`. Phoenix endpoint is overridden to `http://phoenix:6006/v1/traces` inside the compose network.
@@ -791,7 +736,7 @@ With Phoenix running, the event appears as an `infra_unavailable` span
 - Hybrid search + reranker (`/v1/rerank`, supports llama-server and vLLM with model-specific templates)
 - Dual LLM backend (Ollama + OpenAI-compatible)
 - Agentic RAG (LlamaIndex AgentWorkflow + structured `ComplianceAnswer` JSON with `source_number`)
-- Microsoft Teams bot with feedback loop (-1, 0, 1, 2 ratings → JSONL + SQLite)
+- Microsoft Teams bot
 - Phoenix observability with infra metadata in experiments
 - Eval system with `match_mode='any'` for multi-citation
 - Remote stack support (Spark)

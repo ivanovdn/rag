@@ -32,7 +32,6 @@ def qbot(monkeypatch, tmp_path):
     sent = []
     monkeypatch.setattr(b, "_send_message",
                         lambda chat_id, text, content_type="html", retry=False: sent.append(text) or True)
-    bot._pending_ratings.clear()
     while not b._work_q.empty():
         b._work_q.get_nowait()
     b._inflight.clear()
@@ -84,12 +83,20 @@ def test_inbound_marks_message_inflight(qbot):
     assert qbot._inflight == {"m1": now}
 
 
-def test_rating_is_handled_inline_and_not_enqueued(monkeypatch, qbot):
-    monkeypatch.setattr(bot, "save_feedback", lambda **kw: None)
-    bot._pending_ratings["chat1"] = {"question": "q", "answer": "a", "citations": [], "user": "Ann"}
+def test_a_digit_after_an_answer_is_a_new_question(monkeypatch, qbot):
+    """Ratings were removed (owner, 2026-12-09): '2' right after an answer is
+    acked and queued like any message, not captured."""
+    # raising=False: only so the RED run against the old code cannot append to the
+    # developer's real feedback.jsonl; the name does not exist after this task.
+    monkeypatch.setattr(bot, "save_feedback", lambda **kw: None, raising=False)
+    monkeypatch.setattr(bot.settings, "router_enabled", False)
+    monkeypatch.setattr(bot, "_run_rag", lambda q: {
+        "answer": "See AUP.", "citations": [{"doc_title": "AUP", "quote": "See AUP."}],
+        "escalation": {"needed": False}})
+    qbot._answer("chat1", "Can I install software?")
     qbot._handle_inbound("chat1", "2", "Ann", "m2", datetime.now(timezone.utc))
-    assert qbot._work_q.qsize() == 0
-    assert "chat1" not in bot._pending_ratings
+    assert qbot._work_q.qsize() == 1
+    assert any("Got your message" in h for h in qbot._sent)
 
 
 def test_worker_drains_job_and_clears_inflight(monkeypatch, qbot):
@@ -306,23 +313,21 @@ def test_messages_are_enqueued_oldest_first(qbot, monkeypatch):
     assert queued == ["question 1", "question 2", "question 3"]
 
 
-def test_pending_rating_is_not_armed_when_the_combined_send_fails(monkeypatch, qbot):
-    """Answer and rating prompt are now one Graph send (Combined reply send): if it
-    fails, neither reached the user, and rating capture must not arm — otherwise the
-    user's next message would silently become a rating if it reads as a digit."""
+def test_a_failed_reply_send_reports_not_delivered(monkeypatch, qbot):
+    """A failed reply send is reported as not delivered after one attempt — no
+    fallback second call."""
     monkeypatch.setattr(bot.settings, "router_enabled", False)
     monkeypatch.setattr(bot, "_run_rag",
                         lambda q: {"answer": "See AUP.", "citations": [], "escalation": {"needed": False}})
 
     def _send(chat_id, text, content_type="html", retry=False):
         qbot._sent.append(text)
-        return None  # the one combined send fails
+        return None  # the reply send fails
 
     monkeypatch.setattr(qbot, "_send_message", _send)
 
     assert qbot._answer("chat1", "Can I install software?") is False  # nothing was delivered
     assert len(qbot._sent) == 1  # still one attempt, not a fallback second call
-    assert "chat1" not in bot._pending_ratings
 
 
 # --- _run_rag diagnostic logging (CLAUDE.md gotcha: "unavailable" with no cause in the log) ---
