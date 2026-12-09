@@ -79,13 +79,14 @@ def _clean_escalation(value) -> dict:
 def answer_from_citations(citations: list) -> str:
     """The answer as text, built from what the model cited.
 
-    Users see only the citations (channels/teams/renderer.py render_answer), so
-    asking the model for a separate answer field doubled every quote and cut off
-    the longest replies (plan 2026-12-04). `answer` stays in the result dict
-    (eval stores it with each run's output; no evaluator scores it since
-    2026-09-25), and this gives it the same sentences the old prompt asked for,
-    from the citations alone. Entries that are not objects are skipped, never
-    raised on: a parse that raises becomes a worker exception.
+    Users see only the citations (channels/teams/renderer.py render_answer). The
+    model still writes its own `answer` field -- writing it keeps its citations
+    selective (docs/superpowers/specs/2026-12-04-cut-off-answers-results.md; the
+    CLAUDE.md gotcha) -- but that text is ignored: `answer` is rebuilt here, so it
+    never carries model prose the citations do not back. It stays in the result
+    dict for eval's stored outputs; no evaluator scores it since 2026-09-25.
+    Entries that are not objects are skipped, never raised on: a parse that
+    raises becomes a worker exception.
     """
     sentences = []
     for c in citations:

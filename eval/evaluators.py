@@ -175,7 +175,8 @@ def retrieval_section_hit(output, expected):
 
 # ============================================================
 # GENERATION EVALUATORS
-# Source: output["answer"] and output["citations"]
+# Source: output["citations"] (answer_coverage reads output["answer"] but is not
+# in the run set -- see GENERATION_EVALUATORS below)
 # Used in: Tier 2, Chatbot
 # ============================================================
 
@@ -341,7 +342,7 @@ def citation_clause_accuracy(output, expected):
 
 
 def json_parse_success(output, expected):
-    """Did the agent return valid JSON matching the ComplianceAnswer schema?"""
+    """Did the agent's reply parse as JSON? (parse_success from rag.response.parse_agent_response)"""
     if output is None:
         return {"score": 0.0, "label": "error", "explanation": "Task returned None"}
     success = output.get("parse_success", False)

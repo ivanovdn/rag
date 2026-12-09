@@ -92,7 +92,8 @@ def _run_rag(question: str) -> dict:
 
     Outcomes:
       - {"status": "unavailable"}            transient backend failure (retried)
-      - {"answer", "citations", "escalation"} normal ComplianceAnswer
+      - {"answer", "citations", "escalation", ...}  rag.response.parse_agent_response's dict;
+        "answer" is built from the citations, never the model's own text
     """
     # Deferred imports: init_observability() (start_teams_bot.py) must run before LlamaIndex loads.
     import asyncio
@@ -912,10 +913,10 @@ class TeamsBot:
                 outcome = "answered"
                 html = render_answer(result)
             else:
-                # Parsed, not escalated, nothing cited. Before 2026-12-04 the model
-                # also wrote prose in `answer` and this was told apart from an empty
-                # reply ("error"); `answer` is now built from the citations, so an
-                # uncited reply is ungrounded whatever else it said.
+                # Parsed, not escalated, nothing cited. The model's own `answer` text
+                # is ignored (rag/response.py rebuilds `answer` from the citations), so
+                # an uncited reply is ungrounded whatever else it wrote. Until
+                # 2026-12-09 an empty reply was told apart from this as "error".
                 outcome = "escalated_ungrounded"
                 html = render_escalation(text)
             span.set_attribute("compliance_request.outcome", outcome)

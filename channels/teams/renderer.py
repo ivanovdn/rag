@@ -83,7 +83,6 @@ def render_answer(result: dict) -> str:
     Multiple citations are separated with <hr>.
     """
     citations = result.get("citations", [])
-    answer = result.get("answer", "")
 
     if not citations:
         # Second line of defence. The bot escalates an uncited answer before it
