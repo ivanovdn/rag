@@ -13,7 +13,6 @@ def teams_bot(monkeypatch, tmp_path):
     b = bot.TeamsBot(token_refresher=object())
     sent = []
     monkeypatch.setattr(b, "_send_message", lambda chat_id, text, content_type="html", retry=False: sent.append(text) or True)
-    bot._pending_ratings.clear()
     b._sent = sent
     return b
 
@@ -32,7 +31,6 @@ def test_greeting_replies_welcome_no_search(monkeypatch, teams_bot):
     assert called["rag"] is False
     assert any("Trinetix Compliance" in h for h in teams_bot._sent)  # WELCOME_HTML
     assert not any("Got your message" in h for h in teams_bot._sent)  # ack is the poll thread's job
-    assert "chat1" not in bot._pending_ratings
 
 
 def test_out_of_scope_replies_redirect_no_search(monkeypatch, teams_bot):
@@ -42,7 +40,6 @@ def test_out_of_scope_replies_redirect_no_search(monkeypatch, teams_bot):
     teams_bot._answer("chat1", "order me a pizza")
     assert any("only answer questions about company policies" in h for h in teams_bot._sent)
     assert not any("Got your message" in h for h in teams_bot._sent)  # ack is the poll thread's job
-    assert "chat1" not in bot._pending_ratings
 
 
 def test_unintelligible_replies_retype_no_search(monkeypatch, teams_bot):
@@ -52,10 +49,9 @@ def test_unintelligible_replies_retype_no_search(monkeypatch, teams_bot):
     teams_bot._answer("chat1", "църфе ші")
     assert any("retype" in h.lower() for h in teams_bot._sent)
     assert not any("Got your message" in h for h in teams_bot._sent)  # ack is the poll thread's job
-    assert "chat1" not in bot._pending_ratings
 
 
-def test_in_scope_runs_rag_and_prompts_rating(monkeypatch, teams_bot):
+def test_in_scope_answer_is_sent_once_without_a_rating_prompt(monkeypatch, teams_bot):
     monkeypatch.setattr(bot.settings, "router_enabled", True)
     _force(monkeypatch, Category.IN_SCOPE)
     monkeypatch.setattr(bot, "_run_rag",
@@ -65,11 +61,9 @@ def test_in_scope_runs_rag_and_prompts_rating(monkeypatch, teams_bot):
                             "escalation": {"needed": False},
                         })
     teams_bot._answer("chat1", "Can I install software?")
-    assert "chat1" in bot._pending_ratings  # rating prompt stored
-    # Combined reply send: answer and rating prompt are one Graph call, not two.
     assert len(teams_bot._sent) == 1
     assert "See AUP." in teams_bot._sent[0]
-    assert "Was this helpful" in teams_bot._sent[0]
+    assert "Was this helpful" not in teams_bot._sent[0]
 
 
 def test_unavailable_path_sends_once_with_no_rating_prompt(monkeypatch, teams_bot):
@@ -80,10 +74,9 @@ def test_unavailable_path_sends_once_with_no_rating_prompt(monkeypatch, teams_bo
 
     assert len(teams_bot._sent) == 1
     assert "Was this helpful" not in teams_bot._sent[0]
-    assert "chat1" not in bot._pending_ratings
 
 
-def test_escalation_path_still_carries_rating_prompt_in_one_send(monkeypatch, teams_bot):
+def test_escalation_path_sends_the_no_policy_reply_once(monkeypatch, teams_bot):
     monkeypatch.setattr(bot.settings, "router_enabled", False)
     monkeypatch.setattr(
         bot, "_run_rag",
@@ -94,11 +87,10 @@ def test_escalation_path_still_carries_rating_prompt_in_one_send(monkeypatch, te
 
     assert len(teams_bot._sent) == 1
     assert "I couldn't find a policy that answers this." in teams_bot._sent[0]
-    assert "Was this helpful" in teams_bot._sent[0]
-    assert "chat1" in bot._pending_ratings
+    assert "Was this helpful" not in teams_bot._sent[0]
 
 
-def test_error_path_still_carries_rating_prompt_in_one_send(monkeypatch, teams_bot):
+def test_error_path_sends_the_error_reply_once(monkeypatch, teams_bot):
     monkeypatch.setattr(bot.settings, "router_enabled", False)
     monkeypatch.setattr(
         bot, "_run_rag",
@@ -109,8 +101,7 @@ def test_error_path_still_carries_rating_prompt_in_one_send(monkeypatch, teams_b
 
     assert len(teams_bot._sent) == 1
     assert "Compliance lookup failed" in teams_bot._sent[0]
-    assert "Was this helpful" in teams_bot._sent[0]
-    assert "chat1" in bot._pending_ratings
+    assert "Was this helpful" not in teams_bot._sent[0]
 
 
 def test_low_confidence_safe_default_searches(monkeypatch, teams_bot):
@@ -131,10 +122,11 @@ def test_low_confidence_safe_default_searches(monkeypatch, teams_bot):
 def test_router_disabled_bypasses_classifier(monkeypatch, teams_bot):
     monkeypatch.setattr(bot.settings, "router_enabled", False)
     monkeypatch.setattr(router, "classify_message", lambda text: pytest.fail("classifier must not run"))
+    called = {"rag": False}
     monkeypatch.setattr(bot, "_run_rag",
-                        lambda q: {"answer": "x", "citations": [], "escalation": {"needed": False}})
+                        lambda q: called.__setitem__("rag", True) or {"answer": "x", "citations": [], "escalation": {"needed": False}})
     teams_bot._answer("chat1", "hello")  # would be a greeting, but router off -> search
-    assert "chat1" in bot._pending_ratings
+    assert called["rag"] is True
 
 
 def test_fallback_decision_sets_fallback_flag_and_searches(monkeypatch, teams_bot):

@@ -20,8 +20,6 @@ from channels.teams.utils import html_to_text, safe_get_nested, strip_html
 from channels.teams.renderer import (
     ACK_HTML,
     HELP_HTML,
-    RATING_PROMPT_HTML,
-    RATING_THANKS_HTML,
     WELCOME_HTML,
     render_answer,
     render_escalation,
@@ -30,7 +28,6 @@ from channels.teams.renderer import (
     render_unavailable,
     render_unintelligible,
 )
-from channels.teams.feedback import save_feedback
 
 GRAPH_API = "https://graph.microsoft.com/v1.0"
 STATE_FILE = Path("channels/teams/data/bot_state.json")
@@ -65,8 +62,6 @@ _MESSAGES_MAX_PAGES = 10   # per-chat messages: bounds how far back a burst page
 # would be the bug.
 _ABNORMAL_PROCESSED_MESSAGES_MULTIPLIER = 10
 
-_VALID_RATINGS = {"-1", "0", "1", "2"}
-
 # Shutdown sentinel for _work_q. A unique object rather than None so a malformed
 # job can never be mistaken for it: the only producer is _graceful_shutdown, and
 # its job is to unblock a worker parked in the blocking _work_q.get() so the
@@ -79,11 +74,6 @@ _WORKER_STOP = object()
 # here would pull qdrant_client/openai into this module's header (observability-first).
 # The poll thread's ack goes through the same call, so this must not become a stall.
 _GRAPH_RETRY_BACKOFFS: tuple[float, ...] = (0.5, 1.0)
-
-# Pending ratings: chat_id → context dict
-# Lost on restart — acceptable
-_pending_ratings: dict[str, dict] = {}
-
 
 def _message_key(chat_id, message_id):
     """Identify a message by chat AND id.
@@ -678,30 +668,11 @@ class TeamsBot:
         text = message_text.strip()
 
         if text.lower() in ("start", "/start", "help", "/help"):
-            _pending_ratings.pop(chat_id, None)
             self._send_message(chat_id, HELP_HTML)
             return True
 
         if text == "[media/emoji]":
             return True
-
-        # Check if this is a rating for a pending answer
-        if chat_id in _pending_ratings and text in _VALID_RATINGS:
-            ctx = _pending_ratings.pop(chat_id)
-            save_feedback(
-                question=ctx["question"],
-                answer=ctx["answer"],
-                citations=ctx["citations"],
-                rating=int(text),
-                user=ctx["user"],
-                chat_id=chat_id,
-            )
-            self._send_message(chat_id, RATING_THANKS_HTML)
-            print(f"Feedback saved: rating={text} for '{ctx['question'][:50]}...'")
-            return True
-
-        # Not a rating — clear any pending state and hand off as a question.
-        _pending_ratings.pop(chat_id, None)
 
         if message_key and created_time:
             with self._inflight_lock:
@@ -949,27 +920,11 @@ class TeamsBot:
             span.set_attribute("compliance_request.outcome", outcome)
             meta["citations"] = len(result.get("citations") or [])
 
-            # Answer and rating prompt as one Graph send, not two: RATING_PROMPT_HTML is
-            # a self-contained <p><i>...</i></p> block and <hr> is Teams-allowed (CLAUDE.md's
-            # rendering gotcha), so they concatenate cleanly. With one worker thread
-            # serialising every question, the second round-trip (~490ms measured) was pure
-            # queue wait for the next question — halving Graph round-trips here removes it.
             # Worth retrying: the pipeline already spent ~16s producing this.
-            sent = self._send_message(chat_id, html + "<hr>" + RATING_PROMPT_HTML, retry=True)
+            sent = self._send_message(chat_id, html, retry=True)
             _finish_request_span(span, meta, outcome, html, bool(sent))
             if sent:
                 print("[worker] Reply sent")
-                # Arm rating capture only if the combined send succeeded. This is now
-                # structural rather than a second check: the answer and the prompt are
-                # one message, so they always arrive together or not at all — it is no
-                # longer possible for the user to see the answer but not the prompt (or
-                # vice versa) and have their next message silently become a rating.
-                _pending_ratings[chat_id] = {
-                    "question": text,
-                    "answer": result.get("answer", ""),
-                    "citations": result.get("citations", []),
-                    "user": sender_name,
-                }
             return bool(sent)
 
     def _get_my_user_id(self):
