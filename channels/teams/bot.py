@@ -127,8 +127,8 @@ def _run_rag(question: str) -> dict:
         # outcome breakdown — before landing in _worker_loop's catch-all, which
         # sends a generic "something went wrong" reply instead of the
         # escalation the spec promises. Truncated like the transient branch's
-        # log message below: an exception string can be arbitrarily long, and
-        # render_escalation interpolates `reason` into HTML unescaped.
+        # log message below: an exception string can be arbitrarily long. The
+        # reply never shows it (render_escalation takes no reason).
         print(f"RAG pipeline error (retrieval): {e}")
         msg = str(e)
         if len(msg) > 200:
@@ -931,25 +931,18 @@ class TeamsBot:
             escalation = result.get("escalation", {})
             if not result.get("parse_success", True):
                 outcome = "escalated_parse_failure"
-                # A FIXED reason, never result["answer"] or raw_response: the
-                # renderer does not HTML-escape, so model output must not be
-                # interpolated into a message.
-                html = render_escalation(
-                    text,
-                    {"escalation": {"reason": "The answer could not be read in the expected format."}},
-                )
+                # Never result["answer"] or raw_response: the renderer does not
+                # HTML-escape, so model output must not reach a message.
+                html = render_escalation(text)
             elif escalation.get("needed"):
                 outcome = "escalated"
-                html = render_escalation(text, result)
+                html = render_escalation(text)
             elif result.get("answer") and result.get("citations"):
                 outcome = "answered"
                 html = render_answer(result)
             elif result.get("answer"):
                 outcome = "escalated_ungrounded"
-                html = render_escalation(
-                    text,
-                    {"escalation": {"reason": "No policy source could be cited for this question."}},
-                )
+                html = render_escalation(text)
             else:
                 outcome = "error"
                 html = render_error(text, "No answer returned from the pipeline.")

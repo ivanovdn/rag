@@ -51,11 +51,17 @@ def test_render_answer_clause_equal_to_number_shows_number_only():
     assert "Clause 4.7:" not in html  # not rendered as the name form
 
 
-def test_render_escalation_includes_question_and_reason():
-    html = render_escalation("Can I install software?", {"escalation": {"reason": "No policy found."}})
-    assert "Escalated to Compliance Team" in html
+def test_render_escalation_says_no_policy_and_claims_no_forwarding():
+    """Nothing is forwarded — email escalation is not built (owner, 2026-12-09), so
+    the reply must not say it was. No 'Reason' either: the model's reasons are
+    internal notes ('The user is asking…', 'Source 1 mentions…'), and one path
+    passed a raw exception string. The reason stays in the trace."""
+    html = render_escalation("Can I install software?")
+    assert "<b>I couldn't find a policy that answers this.</b>" in html
     assert "Can I install software?" in html
-    assert "No policy found." in html
+    for claim in ("Escalated", "forwarded", "follow up", "Reason"):
+        assert claim not in html
+    assert "<div" not in html  # Teams-safe tags only
 
 
 def test_render_error_includes_error_text():

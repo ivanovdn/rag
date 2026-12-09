@@ -93,7 +93,7 @@ def test_escalation_path_still_carries_rating_prompt_in_one_send(monkeypatch, te
     teams_bot._answer("chat1", "Can I install software?")
 
     assert len(teams_bot._sent) == 1
-    assert "Escalated to Compliance Team" in teams_bot._sent[0]
+    assert "I couldn't find a policy that answers this." in teams_bot._sent[0]
     assert "Was this helpful" in teams_bot._sent[0]
     assert "chat1" in bot._pending_ratings
 

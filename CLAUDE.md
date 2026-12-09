@@ -1,6 +1,6 @@
 # Compliance Q&A Bot — Claude Code Instructions
 
-Internal Compliance Q&A bot using **RAG** (LlamaIndex `AgentWorkflow`, tool-free — retrieval is unconditional, run in code by `rag/search_first.py::prefetch()` before the agent ever runs). Answers employee questions **strictly from approved internal policy DOCX files**; if an answer can't be grounded in policy, it escalates to Compliance with full context.
+Internal Compliance Q&A bot using **RAG** (LlamaIndex `AgentWorkflow`, tool-free — retrieval is unconditional, run in code by `rag/search_first.py::prefetch()` before the agent ever runs). Answers employee questions **strictly from approved internal policy DOCX files**; if an answer can't be grounded in policy, it replies that no policy answers it and points to the Compliance team (nothing is forwarded — email escalation is not built).
 
 **Channels:** Microsoft Teams only (one `$expand=lastMessagePreview` call lists the chats; a chat is fetched only when its newest message is unseen — polls every 5s in business hours / 30s otherwise — configurable via `TEAMS_POLL_INTERVAL`/`TEAMS_IDLE_POLL_INTERVAL`/`TEAMS_BUSINESS_HOURS_START_UTC`/`_END_UTC`, UTC Mon-Fri window; imports RAG directly — no HTTP). The bot is the sole entry point; there is no HTTP API.
 **Deployment:** runs in Docker on a remote **Linux** host (`docker-compose-remote.yml`). All models + Qdrant live on an **NVIDIA Spark** box (`172.20.0.22`); the bot connects out to them. Local dev (everything on localhost) is still supported via env toggles.
