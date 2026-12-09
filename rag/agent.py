@@ -42,9 +42,6 @@ class Escalation(BaseModel):
 
 
 class ComplianceAnswer(BaseModel):
-    answer: str = Field(
-        description="Direct answer pointing the user to the relevant policy. Do NOT interpret or paraphrase policy — state what the policy says and where to find it."
-    )
     citations: list[Citation] = Field(
         description="One or more policy sources. Copy doc_title, section, clause, clause_number exactly from search results."
     )
@@ -57,8 +54,10 @@ class ComplianceAnswer(BaseModel):
 # Prompt builder
 # ============================================================
 
-# Measured against a live qwen3.6 36B at num_ctx 4096 via /api/chat with
-# num_predict=1, reading prompt_eval_count:
+# 571 was measured for the 2350-char prompt; this 2242-char one is shorter, so
+# 571 over-counts (safe for the budget) until Task 6 of plan 2026-12-04
+# re-measures it from paired eval runs. Originally measured against a live
+# qwen3.6 36B at num_ctx 4096 via /api/chat with num_predict=1, reading prompt_eval_count:
 #   this prompt            571 tokens   (the previous one: 1066)
 #   tool schemas             0 tokens   (the previous three: 817)
 #   fixed overhead         571 tokens   (previously 1883 — 46% of the window)
@@ -90,20 +89,19 @@ If none of them answers the question, set escalation.needed = true with a short 
 
 - Quote policy text VERBATIM from every source you cite. Never paraphrase.
 - Cite EVERY source that addresses the question, not just the first. Each gets its own entry in citations with its own quote.
-- Never cite a source you did not use in the answer.
+- Never cite a source that does not address the question.
 - Never invent or assume a rule that is not written in the sources.
 - Copy source_number, doc_title, section, clause and clause_number exactly as they appear in the source header. Use an empty string when there is no clause.
 - If you are uncertain whether a source applies, escalate instead of guessing.
 
 == ANSWER ==
 
-Name the document and location, then quote it:
-"According to [Policy Name], Section: [Section Name], Clause [Number] ([Clause Name]): '[verbatim quote].'"
+The citations ARE the answer. The user sees each one as its document, section and clause, followed by its quote. Write no answer text of your own.
 
-WRONG — advice, and not grounded in a source:
+WRONG quote — advice, and not grounded in a source:
 "You should not install software because it could pose a security risk. The IT team needs to approve all installations first."
 
-WRONG — answered from general knowledge instead of the sources:
+WRONG quote — answered from general knowledge instead of the sources:
 "Based on industry best practices, software installation should be controlled to prevent security vulnerabilities."
 
 == OUTPUT ==
@@ -111,7 +109,6 @@ WRONG — answered from general knowledge instead of the sources:
 Reply with valid JSON only. No text before or after it.
 
 {
-  "answer": "[Document A], Section: [X], Clause [N]: '[quote]'. [Document B], Section: [Y], Clause [M]: '[quote]'.",
   "citations": [
     {"source_number": 1, "doc_title": "exact title from the source header", "section": "exact section name", "clause": "exact clause name", "clause_number": "4.7", "quote": "verbatim text from the source"},
     {"source_number": 2, "doc_title": "second document title", "section": "exact section name", "clause": "exact clause name", "clause_number": "8.7", "quote": "verbatim text from the second source"}
