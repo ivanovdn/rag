@@ -1,11 +1,15 @@
 import pytest
 
-from tests._llm import llm_reachable
+from tests._llm import require_live_llm
 
-pytestmark = [
-    pytest.mark.live_llm,
-    pytest.mark.skipif(not llm_reachable(), reason="no reachable LLM (local-only)"),
-]
+pytestmark = pytest.mark.live_llm
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _live_llm_opt_in():
+    """Opt-in and reachability, checked when a test here runs — never at import
+    (see tests/_llm.py::require_live_llm)."""
+    require_live_llm()
 
 CASES = [
     ("hi", "greeting"),
@@ -28,7 +32,7 @@ def test_classifier_accuracy_on_labeled_set():
     # Imported lazily (not at module top, despite CLAUDE.md): a module-top import of
     # rag.router pulls the llama-index chain at pytest collection time on EVERY offline
     # run, since collection imports this module before the live_llm marker deselects it.
-    # This test auto-skips without an LLM, so we defer the heavy import to execution.
+    # This test runs only on opt-in (LIVE_LLM=1), so we defer the heavy import to execution.
     from rag.router import classify_message
 
     misses = []
