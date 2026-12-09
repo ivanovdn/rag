@@ -2,7 +2,12 @@
 
 Plan `docs/superpowers/plans/2026-12-04-cut-off-and-tracing.md`, Task 6. Run 2026-12-09, 10:12–11:37 UTC, on the VM eval container (SETUP.md Step 11).
 
-**Verdict: ship.** All six lines of the pre-registered rule are met, two of them exactly at their limit. Content is about even: 2 real gains, 1 scoring artefact, 2 partial losses, 1 new over-cautious escalation. The model writes 30% fewer tokens per reply, and answers come back 16–26% faster.
+**Verdict: not adopted. The prompt change (Task 5) was reverted; the code from Task 4 shipped.**
+
+- The pre-registered rule passed. All six lines are met, two of them exactly at their limit, and on the labelled sets the model wrote 30% fewer tokens.
+- A check the owner asked for afterwards, on 58 real production questions (below), showed what the labelled sets could not: they contain only answerable questions. Without the `answer` field, the model declined less often. It answered off-topic and context-less messages with keyword-matched clauses, cited more loosely related clauses, and on real traffic was no faster.
+- Owner's decision, 2026-12-09: keep the old prompt and ship Task 4's code (answered only when cited; malformed citations never crash). That code does not change what the model writes.
+- A reworded prompt would be a new experiment, and the real-question set must be part of it.
 
 ## Setup
 
@@ -57,7 +62,7 @@ The figures come from the agent's `Ollama.astream_chat` span, one per question, 
 | run latency median / p90 / max | 6.4 / 8.6 / 12.7 s | 5.4 / 7.1 / 9.7 s |
 
 - **Completion:** lower on 54 of 61 questions; the median paired difference is −72 tokens.
-- **Prompt:** exactly −44 tokens on all 61 questions. So `FIXED_OVERHEAD_TOKENS` is re-measured as 571 − 44 = **527**, in `rag/agent.py`.
+- **Prompt:** exactly −44 tokens on all 61 questions. That would have made `FIXED_OVERHEAD_TOKENS` 527; it was reverted to 571 with the prompt.
 - **e2e-test-v1 run latency:** median 9.2 → 6.8 s, max 27.9 → 18.8 s.
 
 ## Every changed question (chatbot-test-v2)
@@ -94,8 +99,41 @@ Read side by side, sources included. Each question retrieved the same six source
 
 role-mismatch-v2 and e2e-test-v1: no question changed status.
 
+## Real-question check (owner-requested, after the rule)
+
+- **Data:** Phoenix dataset `real-questions-2026-12-09`. It holds the 58 unique questions that reached the RAG pipeline in production from 2026-09-22 to 2026-12-09, with no labels, so the arms are compared with each other. The local file `eval/datasets/real_questions_2026-12-09.json` is gitignored.
+- **Runs:**
+  - candidate `real-answer-in-code` `RXhwZXJpbWVudDo0MA==` (40);
+  - baseline `real-answer-in-prompt` `RXhwZXJpbWVudDo0MQ==` (41);
+  - the same commits, settings and day as above, 0 errors.
+
+| 58 real questions | Old prompt (baseline) | New prompt (candidate) |
+|---|---|---|
+| declined (`escalation.needed`) | 14 | 8 |
+| same outcome and same citations | 31 of 58 | |
+| citations differ / outcome differs | 19 / 8 | |
+| completion median / max | 314 / 1570 | 329 / 1353 |
+| run latency median / max | 6.3 / 23.6 s | 6.4 / 20.7 s |
+
+**Outcome changes (8):**
+- **Answered what it should decline (4):**
+  - *"Can I bring penguin into office"*: cites Authorized Visitors, which is about people.
+  - *"Which policies can you share?"*: cites No Password Sharing, Illegal Copying and others, matched on "share".
+  - *"How to do this?"* and *"How should I disclose this information?"*: follow-ups with no context; it guessed at DSAR, access and disclosure clauses.
+- **Answered a bare policy title (2):** *"Information Security Policy"* and *"Acceptable Use Policy"* get clauses of that policy. Debatable.
+- **Borderline (1):** *"Where can I find all company policies?"* cites document categorization.
+- **Declined where the old prompt answered (1):** *"How can I contact this hotline…?"*. The policy names the hotline but gives no contact details.
+
+**Citation changes (19):**
+- The candidate usually cites more, often all six sources.
+- Some additions are better, e.g. 6.8 Retention for *"How long does the company keep employee data?"* and the DSAR clauses for *"Can I have a copy of my personal data?"*.
+- Others are noise: six near-identical "Monitoring" clauses for *"How often are compliance policies reviewed?"*.
+- It dropped `[Internal]` from policy names in 3 broad questions.
+
+**Why, as a hypothesis (not measured):** writing the `answer` sentence made the model commit to one answer, and the old rule "Never cite a source you did not use in the answer" tied the citations to it. Removing both loosened what it cites and when it declines.
+
 ## Open finding: `MAX_SOURCE_TOKENS` is stale
 
 - The largest agent prompt here is 2458 tokens with the old prompt, on *"We received an air alert in the Kyiv office…"*. That means about 1887 tokens of sources, above `MAX_SOURCE_TOKENS = 1600`, which was taken from production's largest prompt, 2091 tokens.
-- At cap 1900 the worst case is 527 + 1887 + 1900 = 4314 tokens, over the 4096 window. The largest completion measured with the new prompt is 563 tokens, so a real reply would have to grow about 3× to reach the edge.
+- With the prompt kept, the overhead stays 571. At cap 1900 the worst case is 571 + 1887 + 1900 = 4358 tokens, over the 4096 window. The largest completion seen with the kept prompt is 1570 tokens, on a real question with a 2091-token prompt (3661 in all, so it fit). On the "air alert" prompt, a reply over about 1638 tokens would not fit.
 - This is not changed here. Raising the constant makes `request_budget_ok(4096, 1900)` false and the startup banner warn, so it is a decision about the cap, left to the owner.
