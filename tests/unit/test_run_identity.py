@@ -142,6 +142,7 @@ def test_production_spans_carry_the_same_hashes_under_the_same_names(monkeypatch
     assert attrs["identity.git_commit"] == "22244b6"
     assert attrs["identity.llm_digest_at_startup"] == "07d35212591f"
     assert attrs["identity.router_prompt_sha12"] == ri.router_prompt_sha12()
+    assert attrs["identity.list_check_prompt_sha12"] == ri.list_check_prompt_sha12()
     for key, value in ri.prompt_identity().items():
         assert attrs[f"identity.{key}"] == value
 

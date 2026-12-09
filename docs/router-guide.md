@@ -58,6 +58,23 @@ Gibberish, random characters, or text typed with the wrong keyboard layout.
 
 ---
 
+## Questions about the policies themselves (once switched on)
+
+Some messages ask for the policies, not for a rule: *"Where can I find all company policies?"*,
+*"Which policies can you share?"*, *"what company policies mention communication"*. Until now
+these got "no policy answers this" or a few quoted clauses. When the policy-list feature is
+switched on, the bot answers them directly:
+
+- **"Where are the policies?"** → a link to the page where they are published.
+- **"Which policies do you have?"** → the link, plus every policy the bot knows, grouped by topic.
+- **"Which policies cover X?"** → the link, plus the policies most related to X.
+
+The lists come from the policy documents the bot actually has; the AI never writes a policy
+name. A question about what a policy *says* ("What does the password policy require?") still
+gets the quoted clause, and when unsure the bot answers the way it always has.
+
+---
+
 ## How the bot decides (the rules)
 
 - It uses a quick **AI check** (not keyword matching), so it understands *meaning* — it can tell
@@ -104,6 +121,7 @@ These outages are also recorded, so the team can see exactly when a backend was 
 |---|---|
 | a greeting | shows the welcome — no search |
 | a real policy question | searches and quotes the policy (or says no policy answers it) |
+| a request for the policies themselves | once switched on: the link and the policy names, built from the documents |
 | an off-topic message | replies "I only answer company-policy questions" — no search |
 | unreadable text | asks you to retype — no search |
 | anything, while a backend is down | retries, then "temporarily unavailable — try again" |

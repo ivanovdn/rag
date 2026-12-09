@@ -10,6 +10,7 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import NamedTuple
 
 import requests
 
@@ -25,6 +26,10 @@ from channels.teams.renderer import (
     render_escalation,
     render_error,
     render_out_of_scope,
+    render_policy_location,
+    render_policy_overview,
+    render_policy_topic,
+    render_policy_topic_empty,
     render_unavailable,
     render_unintelligible,
 )
@@ -278,6 +283,53 @@ def _finish_request_span(span, meta: dict, outcome: str, html: str, delivered: b
         span.set_status(Status(StatusCode.ERROR, outcome))
     else:
         span.set_status(Status(StatusCode.OK))
+
+
+class _ListReply(NamedTuple):
+    """A policy-list reply, in _reply's terms. `log` is the "[worker] ..." success line."""
+
+    outcome: str
+    html: str
+    log: str
+    retry: bool = False
+
+
+def _build_list_reply(kind, topic: str, question: str) -> tuple[list[str], _ListReply | None]:
+    """The reply for a policy-list question, and the policy names it lists.
+
+    A reply of None means answer normally: "where" with no POLICIES_PAGE_URL has
+    nothing to point to. Raises on any failure -- _policy_list records it and
+    answers normally, so a list failure is never worse than today. The names
+    come from the collection, never from the model.
+    """
+    # Deferred: init_observability() must run before LlamaIndex loads, as in _run_rag.
+    from rag.policy_catalog import group_titles
+    from rag.policy_list import ListKind, topic_policies
+    from rag.vector_store import policy_titles
+
+    url = settings.policies_page_url
+    if kind == ListKind.WHERE:
+        if not url:
+            return [], None
+        return [], _ListReply("policy_list", render_policy_location(url), "Policy location reply sent")
+    if kind == ListKind.ALL:
+        groups = group_titles(policy_titles())
+        if not groups:
+            raise ValueError("the collection has no policy titles")
+        names = [name for _, members in groups for name in members]
+        return names, _ListReply("policy_list", render_policy_overview(groups, url), "Policy overview reply sent")
+    if kind == ListKind.TOPIC:
+        found = topic_policies(question)
+        if found.status == "unavailable":
+            return [], _ListReply("unavailable", render_unavailable(), "Unavailable notice sent", True)
+        if found.status == "no_match":
+            return [], _ListReply("policy_list", render_policy_topic_empty(topic, url),
+                                  "Policy topic reply sent (no match)")
+        if found.status == "ok":
+            return list(found.names), _ListReply("policy_list", render_policy_topic(topic, found.names, url),
+                                                 "Policy topic reply sent")
+        raise ValueError(f"unexpected topic search status {found.status!r}")
+    raise ValueError(f"no list reply for kind {kind!r}")
 
 
 class TeamsBot:
@@ -781,6 +833,7 @@ class TeamsBot:
             llm_options_identity,
             prompt_identity,
             reranker_identity,
+            list_check_prompt_sha12,
             rewrite_identity,
             router_prompt_sha12,
         )
@@ -789,6 +842,7 @@ class TeamsBot:
             "identity.git_commit": settings.git_commit,
             "identity.llm_digest_at_startup": self._llm_digest_at_startup,
             "identity.router_prompt_sha12": router_prompt_sha12(),
+            "identity.list_check_prompt_sha12": list_check_prompt_sha12(),
             **{f"identity.{k}": v for k, v in prompt_identity().items()},
             **{f"identity.{k}": v for k, v in rewrite_identity().items()},
             **{f"identity.{k}": v for k, v in llm_options_identity().items()},
@@ -807,6 +861,48 @@ class TeamsBot:
         if sent:
             print(f"[worker] {log}")
         return sent
+
+    def _policy_list(self, text, meta):
+        """The policy-list check for an in_scope message (spec 2026-12-09).
+
+        Returns the reply to send, or None to answer normally. None in watch mode,
+        where the reply is built and recorded but not sent, and None after any
+        failure, which is recorded and never costs the user the normal answer.
+        """
+        from rag.observability import record_list_check  # deferred: observability-first
+        from rag.policy_list import ListKind, check_list, resolve_list
+
+        check = check_list(text)
+        kind = resolve_list(check, settings.policy_list_confidence_floor)
+        meta["list_kind"] = kind.value
+        meta["list_confidence"] = check.confidence
+
+        names, reply, error = [], None, ""
+        if kind != ListKind.NONE:
+            try:
+                names, reply = _build_list_reply(kind, check.topic, text)
+            except Exception as exc:
+                error = f"{type(exc).__name__}: {exc}"[:200]
+                print(f"[worker] Policy list build failed, answering normally: {error}")
+
+        served = settings.policy_list_mode == "on" and reply is not None
+        record_list_check(
+            kind=kind.value,
+            confidence=check.confidence,
+            # As the router's: the safe default overrode the model, or the check failed.
+            fallback=(kind != check.kind or check.fallback),
+            topic=check.topic,
+            mode=settings.policy_list_mode,
+            policies=names,
+            outcome=reply.outcome if reply is not None else "",
+            served=served,
+            error=error,
+        )
+        if not served:
+            return None
+        if reply.outcome == "policy_list":
+            meta["policies_listed"] = len(names)
+        return reply
 
     def _answer(self, chat_id, text, sender_name="Unknown", queued_at=None):
         """Worker thread: route, run RAG, reply. Never called from the poll loop.
@@ -884,7 +980,15 @@ class TeamsBot:
                     return self._reply(span, meta, chat_id, "out_of_scope", render_out_of_scope(), "Out-of-scope reply sent")
                 if category == Category.UNINTELLIGIBLE:
                     return self._reply(span, meta, chat_id, "unintelligible", render_unintelligible(), "Unintelligible reply sent")
-                # Category.IN_SCOPE falls through to the RAG pipeline below.
+                # IN_SCOPE. A question asking for the policies themselves may get a
+                # reply built in code instead (spec 2026-12-09). None means answer
+                # normally, which is also where every list failure ends up.
+                if settings.policy_list_runs:
+                    listed = self._policy_list(text, meta)
+                    if listed is not None:
+                        return self._reply(span, meta, chat_id, listed.outcome, listed.html,
+                                           listed.log, retry=listed.retry)
+                # Otherwise IN_SCOPE falls through to the RAG pipeline below.
 
             result = _run_rag(text)
 

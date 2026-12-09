@@ -39,12 +39,12 @@ rag/
   response.py        # parse_agent_response() — JSON parser for agent output
   quotes.py          # add_lead_ins(): a list-item quote is shown after the line introducing its list (computed from the sources the agent saw)
   router.py          # pre-retrieval classify_message() + resolve() (greeting/in_scope/out_of_scope/unintelligible)
+  policy_list.py     # list check (POLICY_LIST_MODE, in_scope only) + topic_policies(); policy_catalog.py groups the titles
   resilience.py      # is_transient() + retry_transient() — classify/retry transient backend failures
   observability.py   # Phoenix init + get_tracer() + record_infra_unavailable() + record_classification()
                      #   one trace per question: compliance_request (root, question+outcome) wraps the
                      #   router, the agent, and EMBEDDING/RETRIEVER/RERANKER spans on the retrieval leaves
-  tools/             # search_policies (run BEFORE the agent, by rag/search_first.py)
-                     #   (clarify.py exists but is NOT imported/used)
+  tools/             # search_policies (run BEFORE the agent, by rag/search_first.py); clarify.py is NOT imported/used
   search_first.py    # prefetch() + compose_agent_input() — retrieval front-end
   query_rewrite.py   # QUERY_REWRITE: LLM rephrasings for retrieval only — off by default; never blocks
   run_identity.py    # content hashes of prompt + agent-input layout, LLM digest — shared by eval metadata and prod spans
@@ -59,7 +59,7 @@ tests/               # unit/ (pure-logic) + load/ (offline 30-chat poll-loop soa
 
 **Message flow (Teams):** the poll thread runs `_handle_inbound` (commands, an immediate `ACK_HTML`) and enqueues onto `_work_q`; **exactly one** worker thread runs `_answer` (router + RAG + reply), so detection never blocks on the ~16s pipeline. `_ensure_worker()` restarts the worker if it dies. The persisted `last_check` is held behind in-flight messages so a restart re-delivers unanswered questions — at-least-once, bounded by the `TEAMS_MAX_STATE_AGE_MINUTES` clamp. On SIGTERM the bot drains the in-flight answer (`TEAMS_SHUTDOWN_GRACE_SECONDS`), saves state and exits 0 instead of being SIGKILLed — see the gotcha row for the two graces that must stay ordered. Escalation is decided in three layers: retrieval returning no match escalates in code with no LLM call; the model sets `escalation.needed` when sources do not answer the question; and a grounding backstop refuses to render an answer whose parse failed or whose citations are empty (outcomes `escalated_parse_failure` / `escalated_ungrounded`).
 
-**Input classification (router):** before retrieval, `_answer` (when `ROUTER_ENABLED`) runs one temperature-0 LLM call (`rag/router.py` `classify_message`) tagging the message `greeting | in_scope | out_of_scope | unintelligible`. Only `in_scope` reaches the RAG pipeline; greeting→`WELCOME_HTML`, out_of_scope→`render_out_of_scope()`, unintelligible→`render_unintelligible()` (no search). **Safe-default invariant:** confidence `< ROUTER_CONFIDENCE_FLOOR`, or ANY classifier failure/unparseable output → `in_scope` (it can never refuse a real question). Logged to Phoenix via `record_classification` (`router_category/confidence/fallback/message` — full message recorded for audit). Editable tuning surface: `ROUTER_SYSTEM_PROMPT` (prompt+categories) in `rag/router.py`, the two messages in `renderer.py`.
+**Input classification (router):** before retrieval, `_answer` (when `ROUTER_ENABLED`) runs one temperature-0 LLM call (`rag/router.py` `classify_message`) tagging the message `greeting | in_scope | out_of_scope | unintelligible`. Only `in_scope` reaches the RAG pipeline; greeting→`WELCOME_HTML`, out_of_scope→`render_out_of_scope()`, unintelligible→`render_unintelligible()` (no search). **Safe-default invariant:** confidence `< ROUTER_CONFIDENCE_FLOOR`, or ANY classifier failure/unparseable output → `in_scope` (it can never refuse a real question). Logged to Phoenix via `record_classification` (`router_category/confidence/fallback/message` — full message recorded for audit). Editable tuning surface: `ROUTER_SYSTEM_PROMPT` (prompt+categories) in `rag/router.py`, the two messages in `renderer.py`. **Policy-list questions** (spec 2026-12-09): with `POLICY_LIST_MODE` watch/on, an `in_scope` message gets a second temp-0 check (`rag/policy_list.py`); where/all/topic get a reply built in code from the collection's titles or the reranked candidates (never model text), and `watch` only records it. Off by default; gate any change to its prompt with `scripts/replay_list_check.py` (SETUP.md Step 11).
 
 **Infra resilience:** transient backend failures (conn errors, timeouts, 5xx from embeddings/Qdrant/LLM) are retried (`retry_transient`, backoffs `(0.5,1,2)s` → up to 4 attempts) and, if still failing, become a clean **"service temporarily unavailable"** reply — never a content escalation, never a leaked raw error. Two interception points: retrieval (inside `search_policies` → sets `sp._retrieval_unavailable`, returns sentinel `POLICY_SEARCH_UNAVAILABLE`) and the LLM/agent boundary (in `_run_rag`, returns `{"status":"unavailable"}`). Each records a distinct `infra_unavailable` Phoenix span (`failed_component`, `error_type`, `retries_attempted`). Non-transient errors still propagate to escalation as before.
 
@@ -85,7 +85,7 @@ BM25_ENABLED (off)                        PHOENIX_ENDPOINT (Docker: http://phoen
 TEAMS_TENANT_ID / CLIENT_ID / CLIENT_SECRET / REFRESH_TOKEN
 TEAMS_IDLE_POLL_INTERVAL (30s outside business hours) / TEAMS_BUSINESS_HOURS_START_UTC / _END_UTC (07-19 UTC Mon-Fri) / TEAMS_MESSAGES_PAGE_SIZE (5, $top per chat)
 TEAMS_SHUTDOWN_GRACE_SECONDS (12, SIGTERM drain; must stay under the bot service's stop_grace_period — 30s in docker-compose-remote.yml)
-ROUTER_ENABLED (kill switch) / ROUTER_LLM_MODEL (blank=main LLM) / ROUTER_CONFIDENCE_FLOOR (0.6)
+ROUTER_ENABLED (kill switch) / ROUTER_LLM_MODEL (blank=main LLM) / ROUTER_CONFIDENCE_FLOOR (0.6) / POLICY_LIST_MODE=off|watch|on (off) / POLICIES_PAGE_URL (blank = no link)
 QUERY_REWRITE=off|multi|multi_titles|hyde (off)  QUERY_REWRITE_TIMEOUT (20s) — reranker + agent always see the original question
 ```
 

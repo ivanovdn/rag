@@ -1,3 +1,7 @@
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
 import rag.observability as obs
 
 
@@ -30,3 +34,24 @@ def test_record_classification_records_all_attributes_including_message(monkeypa
     assert span.attributes["router_confidence"] == 0.93
     assert span.attributes["router_fallback"] is False
     assert span.attributes["router_message"] == "order me a pizza"  # audit: full message recorded
+
+
+def test_record_list_check_records_every_attribute(monkeypatch):
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    monkeypatch.setattr(obs, "get_tracer", lambda: provider.get_tracer("test"))
+
+    obs.record_list_check(kind="topic", confidence=0.91, fallback=False, topic="backups", mode="watch",
+                          policies=["Backup Policy", "Password Policy"], outcome="policy_list", served=False)
+    obs.record_list_check(kind="none", confidence=0.2, fallback=True, topic="", mode="on",
+                          policies=[], outcome="", served=False, error="")
+
+    first, second = exporter.get_finished_spans()
+    assert first.name == "list_check"
+    a = first.attributes
+    assert (a["list_check.kind"], a["list_check.confidence"], a["list_check.fallback"]) == ("topic", 0.91, False)
+    assert (a["list_check.topic"], a["list_check.mode"]) == ("backups", "watch")
+    assert tuple(a["list_check.policies"]) == ("Backup Policy", "Password Policy") and a["list_check.policy_count"] == 2
+    assert (a["list_check.outcome"], a["list_check.served"], a["list_check.error"]) == ("policy_list", False, "")
+    assert second.attributes["list_check.policy_count"] == 0
