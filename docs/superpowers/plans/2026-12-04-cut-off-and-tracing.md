@@ -1093,7 +1093,10 @@ Both arms run the same code (Task 4), on the same day, at cap 1900. Only the pro
 1. `json_parse_success` is 1.0 on every row of all three candidate experiments.
 2. `chatbot-test-v2` cited is ≥ baseline − 1.
 3. `role-mismatch-v2`: RM-004 and both controls are cited as in the baseline.
-4. `e2e-test-v1`: mean `answer_coverage` is ≥ baseline − 0.04 (one question in 25).
+4. `e2e-test-v1`: mean `citation_section_accuracy` is ≥ baseline − 0.04 (one question in 25).
+   *Replaced 2026-12-09, before any run:* this line first scored `answer_coverage`, which no evaluator
+   list runs. It was dropped on purpose on 2026-09-25 as a word-overlap heuristic that penalises
+   verbatim quoting (`eval/evaluators.py`), and tier2 already scores the `citation_*` evaluators.
 5. `chatbot-test-v2` escalations are ≤ baseline + 1.
 6. Median agent completion tokens on `chatbot-test-v2` are lower than the baseline's.
 

@@ -16,7 +16,7 @@ def parse_agent_response(raw_response: str) -> dict:
     if json_str:
         try:
             parsed = json.loads(json_str)
-            citations = parsed.get("citations") or []
+            citations = _clean_citations(parsed.get("citations"))
             return {
                 "answer": answer_from_citations(citations),
                 "citations": citations,
@@ -36,15 +36,33 @@ def parse_agent_response(raw_response: str) -> dict:
     }
 
 
+def _clean_citations(value) -> list:
+    """Only the entries that cite something: objects naming a document or quoting one.
+
+    The citations are the whole grounding gate (bot._answer answers a reply only
+    when it cites) and what render_answer iterates. So a non-list (`5` raised in
+    this parse, a string reached the renderer as an "answered" reply and raised
+    there), a string entry, or an empty object must reach neither: a reply that
+    cites only those is ungrounded.
+    """
+    if not isinstance(value, list):
+        return []
+    return [
+        c for c in value
+        if isinstance(c, dict) and (str(c.get("doc_title") or "").strip() or str(c.get("quote") or "").strip())
+    ]
+
+
 def answer_from_citations(citations: list) -> str:
     """The answer as text, built from what the model cited.
 
     Users see only the citations (channels/teams/renderer.py render_answer), so
     asking the model for a separate answer field doubled every quote and cut off
-    the longest replies (plan 2026-12-04). Eval's answer_coverage still reads
-    `answer`; this gives it the same sentences the old prompt asked for, from the
-    citations alone. Entries that are not objects are skipped, never raised on:
-    a parse that raises becomes a worker exception.
+    the longest replies (plan 2026-12-04). `answer` stays in the result dict
+    (eval stores it with each run's output; no evaluator scores it since
+    2026-09-25), and this gives it the same sentences the old prompt asked for,
+    from the citations alone. Entries that are not objects are skipped, never
+    raised on: a parse that raises becomes a worker exception.
     """
     sentences = []
     for c in citations:

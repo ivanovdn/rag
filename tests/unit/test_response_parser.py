@@ -1,3 +1,7 @@
+import json
+
+import pytest
+
 from rag.response import answer_from_citations, parse_agent_response, _extract_json
 
 
@@ -62,6 +66,22 @@ def test_answer_building_skips_malformed_citations():
     result = parse_agent_response(raw)
     assert result["citations"] == [] and result["answer"] == ""
     assert answer_from_citations(["not an object", _AUP]) == answer_from_citations([_AUP])
+
+
+@pytest.mark.parametrize("citations", ["5", "true", '"AUP 4.7"', '{"doc_title": "AUP"}', '["x"]', "[{}]", '[{"section": "S"}]'])
+def test_citations_that_cite_nothing_parse_to_an_empty_list(citations):
+    """The citations are the whole grounding gate (bot._answer) and what
+    render_answer iterates: a non-list, a string entry or an empty object must
+    reach neither. `5` used to raise inside the parse itself."""
+    raw = '{"citations": %s, "escalation": {"needed": false, "reason": ""}}' % citations
+    result = parse_agent_response(raw)
+    assert result["parse_success"] is True
+    assert result["citations"] == [] and result["answer"] == ""
+
+
+def test_junk_entries_are_dropped_and_real_citations_kept():
+    raw = '{"citations": ["x", {}, %s], "escalation": {"needed": false, "reason": ""}}' % json.dumps(_AUP)
+    assert parse_agent_response(raw)["citations"] == [_AUP]
 
 
 def test_malformed_json_falls_back_to_raw():

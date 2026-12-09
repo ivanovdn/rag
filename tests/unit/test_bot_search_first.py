@@ -10,6 +10,7 @@ import pytest
 import channels.teams.bot as bot
 import rag.search_first as sf
 import rag.tools.search_policies as sp
+from rag.response import parse_agent_response
 
 
 @pytest.fixture
@@ -278,6 +279,18 @@ def test_a_parsed_reply_citing_nothing_is_escalated_as_ungrounded(monkeypatch, t
         "escalation": {"needed": False, "reason": ""},
         "parse_success": True,
     })
+
+    assert outcome == "escalated_ungrounded"
+    assert "I couldn't find a policy that answers this." in html
+
+
+
+@pytest.mark.parametrize("citations", ["5", '"AUP 4.7"', '{"doc_title": "AUP"}', '["x"]', "[{}]"])
+def test_a_reply_citing_only_junk_is_ungrounded_not_a_crash(monkeypatch, tmp_path, citations):
+    """Parser and bot together: before, a string reached render_answer as an
+    "answered" reply and raised, and `5` raised in the parse itself."""
+    result = parse_agent_response('{"citations": %s, "escalation": {"needed": false, "reason": ""}}' % citations)
+    html, outcome = _sent(monkeypatch, tmp_path, result)
 
     assert outcome == "escalated_ungrounded"
     assert "I couldn't find a policy that answers this." in html
