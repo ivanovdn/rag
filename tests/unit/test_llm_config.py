@@ -1,5 +1,5 @@
 from config import settings
-from rag.agent import SYSTEM_PROMPT, get_llm
+from rag.agent import get_llm
 
 
 def test_ollama_llm_gets_keep_alive_from_settings(monkeypatch):
@@ -104,7 +104,7 @@ def test_the_request_budget_fits_in_the_context_window():
     num_ctx = settings.ollama_num_ctx
     num_predict = settings.ollama_num_predict
 
-    assert len(SYSTEM_PROMPT) == 2242, (
+    assert len(SYSTEM_PROMPT) == 2350, (
         "SYSTEM_PROMPT changed; re-measure FIXED_OVERHEAD_TOKENS with "
         "/api/chat num_predict=1 and update both numbers together"
     )
@@ -207,10 +207,3 @@ def test_identity_records_the_ollama_sizes(monkeypatch):
     monkeypatch.setattr(settings, "ollama_num_ctx", 4096)
     monkeypatch.setattr(settings, "ollama_num_predict", 1900)
     assert llm_options_identity() == {"ollama_num_ctx": "4096", "ollama_num_predict": "1900"}
-
-
-def test_the_prompt_does_not_ask_for_an_answer_field():
-    """Users see only the citations; the answer field doubled every quote and
-    cut off the longest replies (plan 2026-12-04). rag.response builds it."""
-    assert '"answer"' not in SYSTEM_PROMPT
-    assert '"citations"' in SYSTEM_PROMPT and '"escalation"' in SYSTEM_PROMPT

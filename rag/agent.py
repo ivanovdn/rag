@@ -42,6 +42,9 @@ class Escalation(BaseModel):
 
 
 class ComplianceAnswer(BaseModel):
+    answer: str = Field(
+        description="Direct answer pointing the user to the relevant policy. Do NOT interpret or paraphrase policy — state what the policy says and where to find it."
+    )
     citations: list[Citation] = Field(
         description="One or more policy sources. Copy doc_title, section, clause, clause_number exactly from search results."
     )
@@ -54,18 +57,14 @@ class ComplianceAnswer(BaseModel):
 # Prompt builder
 # ============================================================
 
-# Re-measured 2026-12-09 for this 2242-char prompt: 571 - 44 = 527. The 44 is the
-# median paired prompt delta, new prompt minus old, on the same 61 chatbot-test-v2
-# questions (-44 on every one; Phoenix experiments 34 vs 37, see
-# docs/superpowers/specs/2026-12-04-cut-off-answers-results.md). The 571 was
-# measured for the old 2350-char prompt against a live qwen3.6 36B at num_ctx 4096
-# via /api/chat with num_predict=1, reading prompt_eval_count:
-#   that prompt            571 tokens   (the one before it: 1066)
+# Measured against a live qwen3.6 36B at num_ctx 4096 via /api/chat with
+# num_predict=1, reading prompt_eval_count:
+#   this prompt            571 tokens   (the previous one: 1066)
 #   tool schemas             0 tokens   (the previous three: 817)
 #   fixed overhead         571 tokens   (previously 1883 — 46% of the window)
 # Re-measure both constants below if you edit the prompt; the guard in
 # tests/unit/test_llm_config.py pins them to its character count.
-FIXED_OVERHEAD_TOKENS = 527
+FIXED_OVERHEAD_TOKENS = 571
 # Largest source payload observed in Phoenix: a 2091-token prompt on 2026-11-12
 # minus FIXED_OVERHEAD_TOKENS (~1520), rounded up. Was 1300 (stale).
 MAX_SOURCE_TOKENS = 1600
@@ -91,19 +90,20 @@ If none of them answers the question, set escalation.needed = true with a short 
 
 - Quote policy text VERBATIM from every source you cite. Never paraphrase.
 - Cite EVERY source that addresses the question, not just the first. Each gets its own entry in citations with its own quote.
-- Never cite a source that does not address the question.
+- Never cite a source you did not use in the answer.
 - Never invent or assume a rule that is not written in the sources.
 - Copy source_number, doc_title, section, clause and clause_number exactly as they appear in the source header. Use an empty string when there is no clause.
 - If you are uncertain whether a source applies, escalate instead of guessing.
 
 == ANSWER ==
 
-The citations ARE the answer. The user sees each one as its document, section and clause, followed by its quote. Write no answer text of your own.
+Name the document and location, then quote it:
+"According to [Policy Name], Section: [Section Name], Clause [Number] ([Clause Name]): '[verbatim quote].'"
 
-WRONG quote — advice, and not grounded in a source:
+WRONG — advice, and not grounded in a source:
 "You should not install software because it could pose a security risk. The IT team needs to approve all installations first."
 
-WRONG quote — answered from general knowledge instead of the sources:
+WRONG — answered from general knowledge instead of the sources:
 "Based on industry best practices, software installation should be controlled to prevent security vulnerabilities."
 
 == OUTPUT ==
@@ -111,6 +111,7 @@ WRONG quote — answered from general knowledge instead of the sources:
 Reply with valid JSON only. No text before or after it.
 
 {
+  "answer": "[Document A], Section: [X], Clause [N]: '[quote]'. [Document B], Section: [Y], Clause [M]: '[quote]'.",
   "citations": [
     {"source_number": 1, "doc_title": "exact title from the source header", "section": "exact section name", "clause": "exact clause name", "clause_number": "4.7", "quote": "verbatim text from the source"},
     {"source_number": 2, "doc_title": "second document title", "section": "exact section name", "clause": "exact clause name", "clause_number": "8.7", "quote": "verbatim text from the second source"}
