@@ -10,6 +10,7 @@ import pytest
 import channels.teams.bot as bot
 import rag.search_first as sf
 import rag.tools.search_policies as sp
+from rag.response import parse_agent_response
 
 
 @pytest.fixture
@@ -256,3 +257,40 @@ def test_a_failing_lead_in_step_never_costs_the_answer(monkeypatch):
     monkeypatch.setattr(bot, "add_lead_ins", _boom)
     result = bot._run_rag("q")
     assert result["citations"][0]["quote"] == "some quoted text here"
+
+
+def test_a_cited_reply_is_answered_whatever_its_answer_text(monkeypatch, tmp_path):
+    """Grounding is the citations. A reply is answered because it cites, not
+    because some text field is non-empty."""
+    _, outcome = _sent(monkeypatch, tmp_path, {
+        "answer": "",
+        "citations": [{"doc_title": "AUP", "section": "Use", "clause": "", "clause_number": "4.7", "quote": "q"}],
+        "escalation": {"needed": False, "reason": ""},
+        "parse_success": True,
+    })
+
+    assert outcome == "answered"
+
+
+def test_a_parsed_reply_citing_nothing_is_escalated_as_ungrounded(monkeypatch, tmp_path):
+    html, outcome = _sent(monkeypatch, tmp_path, {
+        "answer": "",
+        "citations": [],
+        "escalation": {"needed": False, "reason": ""},
+        "parse_success": True,
+    })
+
+    assert outcome == "escalated_ungrounded"
+    assert "I couldn't find a policy that answers this." in html
+
+
+
+@pytest.mark.parametrize("citations", ["5", '"AUP 4.7"', '{"doc_title": "AUP"}', '["x"]', "[{}]"])
+def test_a_reply_citing_only_junk_is_ungrounded_not_a_crash(monkeypatch, tmp_path, citations):
+    """Parser and bot together: before, a string reached render_answer as an
+    "answered" reply and raised, and `5` raised in the parse itself."""
+    result = parse_agent_response('{"citations": %s, "escalation": {"needed": false, "reason": ""}}' % citations)
+    html, outcome = _sent(monkeypatch, tmp_path, result)
+
+    assert outcome == "escalated_ungrounded"
+    assert "I couldn't find a policy that answers this." in html

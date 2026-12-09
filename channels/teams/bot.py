@@ -253,7 +253,7 @@ def _identity_lines() -> list[str]:
 # Outcomes where the user did not get what the bot is for: an outage, an answer
 # that could not be read, or one that cited nothing. A model's own escalation is
 # not here -- that is the bot working as designed.
-_FAILED_OUTCOMES = frozenset({"unavailable", "escalated_parse_failure", "escalated_ungrounded", "error"})
+_FAILED_OUTCOMES = frozenset({"unavailable", "escalated_parse_failure", "escalated_ungrounded"})
 
 
 def _finish_request_span(span, meta: dict, outcome: str, html: str, delivered: bool) -> None:
@@ -908,15 +908,16 @@ class TeamsBot:
             elif escalation.get("needed"):
                 outcome = "escalated"
                 html = render_escalation(text)
-            elif result.get("answer") and result.get("citations"):
+            elif result.get("citations"):
                 outcome = "answered"
                 html = render_answer(result)
-            elif result.get("answer"):
+            else:
+                # Parsed, not escalated, nothing cited. Before 2026-12-04 the model
+                # also wrote prose in `answer` and this was told apart from an empty
+                # reply ("error"); `answer` is now built from the citations, so an
+                # uncited reply is ungrounded whatever else it said.
                 outcome = "escalated_ungrounded"
                 html = render_escalation(text)
-            else:
-                outcome = "error"
-                html = render_error(text, "No answer returned from the pipeline.")
             span.set_attribute("compliance_request.outcome", outcome)
             meta["citations"] = len(result.get("citations") or [])
 
