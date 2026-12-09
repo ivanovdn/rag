@@ -256,3 +256,28 @@ def test_a_failing_lead_in_step_never_costs_the_answer(monkeypatch):
     monkeypatch.setattr(bot, "add_lead_ins", _boom)
     result = bot._run_rag("q")
     assert result["citations"][0]["quote"] == "some quoted text here"
+
+
+def test_a_cited_reply_is_answered_whatever_its_answer_text(monkeypatch, tmp_path):
+    """Grounding is the citations. A reply is answered because it cites, not
+    because some text field is non-empty."""
+    _, outcome = _sent(monkeypatch, tmp_path, {
+        "answer": "",
+        "citations": [{"doc_title": "AUP", "section": "Use", "clause": "", "clause_number": "4.7", "quote": "q"}],
+        "escalation": {"needed": False, "reason": ""},
+        "parse_success": True,
+    })
+
+    assert outcome == "answered"
+
+
+def test_a_parsed_reply_citing_nothing_is_escalated_as_ungrounded(monkeypatch, tmp_path):
+    html, outcome = _sent(monkeypatch, tmp_path, {
+        "answer": "",
+        "citations": [],
+        "escalation": {"needed": False, "reason": ""},
+        "parse_success": True,
+    })
+
+    assert outcome == "escalated_ungrounded"
+    assert "I couldn't find a policy that answers this." in html

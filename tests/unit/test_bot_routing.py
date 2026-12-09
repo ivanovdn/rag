@@ -90,7 +90,7 @@ def test_escalation_path_sends_the_no_policy_reply_once(monkeypatch, teams_bot):
     assert "Was this helpful" not in teams_bot._sent[0]
 
 
-def test_error_path_sends_the_error_reply_once(monkeypatch, teams_bot):
+def test_an_uncited_reply_sends_the_no_policy_reply_once(monkeypatch, teams_bot):
     monkeypatch.setattr(bot.settings, "router_enabled", False)
     monkeypatch.setattr(
         bot, "_run_rag",
@@ -100,7 +100,7 @@ def test_error_path_sends_the_error_reply_once(monkeypatch, teams_bot):
     teams_bot._answer("chat1", "Can I install software?")
 
     assert len(teams_bot._sent) == 1
-    assert "Compliance lookup failed" in teams_bot._sent[0]
+    assert "I couldn't find a policy that answers this." in teams_bot._sent[0]
     assert "Was this helpful" not in teams_bot._sent[0]
 
 
