@@ -170,3 +170,34 @@ def test_nothing_rederives_the_cosine_floor_predicate_inline():
             offenders.append(f"{path} re-derives the predicate; use settings.cosine_floor_applies")
 
     assert offenders == [], "\n" + "\n".join(offenders)
+
+
+# --- rerank_top_n and the `reranked` flag (policy-list topic search, 2026-12-09) ------
+
+
+def _capturing_rerank(seen, score=0.9):
+    def _fake(query, results, top_n):
+        seen["top_n"] = top_n
+        return [dict(results[0], rerank_score=score)]
+    return _fake
+
+
+def test_the_answer_path_still_keeps_reranker_top_n(reranked, monkeypatch):
+    seen = {}
+    monkeypatch.setattr(sp, "rerank", _capturing_rerank(seen))
+    reranked.search_policies("anything")
+    assert seen["top_n"] == reranked.settings.reranker_top_n
+
+
+def test_a_caller_can_keep_every_reranked_candidate(reranked, monkeypatch):
+    seen = {}
+    monkeypatch.setattr(sp, "rerank", _capturing_rerank(seen))
+    reranked.search_policies("anything", rerank_top_n=25)
+    assert seen["top_n"] == 25
+
+
+@pytest.mark.parametrize("score, scored", [(0.8, True), (None, False)])
+def test_each_result_says_whether_the_reranker_scored_it(reranked, monkeypatch, score, scored):
+    monkeypatch.setattr(sp, "rerank", _rerank_returning(score))
+    reranked.search_policies("anything")
+    assert reranked._last_search_results[0]["reranked"] is scored

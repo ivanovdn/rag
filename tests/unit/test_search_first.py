@@ -92,3 +92,11 @@ def test_compose_puts_the_question_first_then_the_sources():
 
     assert composed.startswith("Can I install software?")
     assert "[Source 1] AUP" in composed
+
+
+def test_prefetch_passes_rerank_top_n_through_and_defaults_to_none(monkeypatch):
+    seen = []
+    monkeypatch.setattr(sp, "search_policies", lambda q, *a, **k: seen.append(k.get("rerank_top_n")) or "[Source 1] x")
+    sf.prefetch("q")
+    sf.prefetch("q", rerank_top_n=25)
+    assert seen == [None, 25]

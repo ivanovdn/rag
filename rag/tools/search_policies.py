@@ -20,7 +20,7 @@ NO_MATCH = "NO_RELEVANT_POLICY_FOUND"
 UNAVAILABLE = "POLICY_SEARCH_UNAVAILABLE"
 
 
-def search_policies(query: str, top_k: int = 6) -> str:
+def search_policies(query: str, top_k: int = 6, *, rerank_top_n: int | None = None) -> str:
     """
     Search approved compliance policy documents for information relevant to the query.
     Uses hybrid search (semantic + keyword matching) for best accuracy.
@@ -29,6 +29,9 @@ def search_policies(query: str, top_k: int = 6) -> str:
         query: Natural language search query describing what policy info you need.
                Be specific — include relevant terms, clause numbers, or policy names.
         top_k: Number of most relevant policy sections to return (default 6).
+        rerank_top_n: How many reranked results to keep. None keeps
+               RERANKER_TOP_N, the answer path's value; the policy-list topic
+               search passes RERANKER_CANDIDATES to keep every candidate.
 
     Returns:
         Formatted policy excerpts with document name, section, clause, clause number,
@@ -109,7 +112,7 @@ def search_policies(query: str, top_k: int = 6) -> str:
 
     # Step 2: Rerank (if enabled)
     if settings.reranker_enabled and results:
-        results = rerank(query, results, top_n=settings.reranker_top_n)
+        results = rerank(query, results, top_n=rerank_top_n or settings.reranker_top_n)
 
     # Step 3: Capture structured results for eval logging.
     # score_type travels with retrieval_score because it is that number's unit:
@@ -129,6 +132,10 @@ def search_policies(query: str, top_k: int = 6) -> str:
             # shows that a rewrite widened the pool the reranker chose from.
             "original_rank": r.get("original_rank"),
             "score_type": r.get("score_type", ""),
+            # Whether the reranker scored this result. Its fallback path returns
+            # none, and rerank_score above then reads 0: a reader applying a
+            # floor (the policy-list topic search) must not take that for a score.
+            "reranked": "rerank_score" in r,
         }
         for r in results
     ]
@@ -191,6 +198,9 @@ async def _search_policies_async(query: str, top_k: int = 6) -> str:
 # `fn` (not `async_fn`) is what the tool schema/description is derived from, so the
 # LLM-facing signature `search_policies(query, top_k=6)` referenced in rag/agent.py's
 # system prompt is unchanged. `async_fn` only swaps out which coroutine actually runs.
+# The agent is tool-free (ALL_TOOLS == []), so nothing hands this tool to a model
+# today; if something does again, pin `fn_schema` first -- the keyword-only
+# `rerank_top_n` (policy-list topic search) would otherwise reach the schema.
 search_policies_tool = FunctionTool.from_defaults(
     fn=search_policies,
     async_fn=_search_policies_async,

@@ -17,15 +17,19 @@ gotchas).
 
 import json
 import logging
+from dataclasses import dataclass
 from enum import Enum
 
 from llama_index.core.llms import ChatMessage, MessageRole
 from pydantic import BaseModel, ConfigDict, ValidationError
 
+import rag.tools.search_policies as sp  # module globals: never from-import them
 from config import settings
 from rag.agent import get_llm
+from rag.policy_catalog import display_name
 from rag.resilience import retry_transient
 from rag.response import _extract_json  # the router's tolerant JSON extractor
+from rag.search_first import prefetch
 
 logger = logging.getLogger(__name__)
 
@@ -120,3 +124,67 @@ def resolve_list(check: ListCheck, floor: float) -> ListKind:
     if check.kind == ListKind.TOPIC and not check.topic.strip():
         return ListKind.NONE
     return check.kind
+
+
+# --- "which policies cover X?": the topic search ------------------------------------
+
+MAX_TOPIC_POLICIES = 8
+
+
+@dataclass(frozen=True)
+class TopicList:
+    """What a topic reply lists.
+
+    status is PrefetchResult's: "ok" | "no_match" | "unavailable". names are
+    display names, best first. scores[i] is the best rerank score behind
+    names[i], or None when the reranker did not score it (its fallback path);
+    the replay prints them so POLICY_LIST_TOPIC_MIN_SCORE can be tuned.
+    """
+
+    status: str
+    names: tuple[str, ...] = ()
+    scores: tuple[float | None, ...] = ()
+
+
+def topic_policies(question: str) -> TopicList:
+    """The distinct policies among every reranked candidate for `question`.
+
+    The user's message is searched verbatim, not the extracted topic: prefetch
+    records that rewriting a question into keywords measurably hurts this
+    retrieval stack. Every reranked candidate is kept (RERANKER_CANDIDATES), not
+    the answer path's top RERANKER_TOP_N, and the policies come out best first,
+    at most MAX_TOPIC_POLICIES -- the most related ones, not a complete list.
+
+    POLICY_LIST_TOPIC_MIN_SCORE is the topic list's own floor, never
+    RERANKER_MIN_SCORE, which the search has already applied to the top result.
+    It applies only to candidates the reranker scored: the fallback path carries
+    no score, and reading a missing one as 0 would turn a reranker outage into
+    "no policies on that topic" (CLAUDE.md, "A relevance setting that never
+    fires").
+
+    Reads sp._last_search_results right after its own prefetch: the single-worker
+    reset-then-read contract the answer path relies on.
+    """
+    found = prefetch(question, rerank_top_n=settings.reranker_candidates)
+    if found.status != "ok":
+        return TopicList(found.status)
+
+    names: list[str] = []
+    scores: list[float | None] = []
+    seen: set[str] = set()
+    for entry in sp._last_search_results:
+        scored = entry["reranked"]
+        if scored and entry["rerank_score"] < settings.policy_list_topic_min_score:
+            continue
+        name = display_name(entry["doc_title"])
+        if name.casefold() in seen:
+            continue
+        seen.add(name.casefold())
+        names.append(name)
+        scores.append(entry["rerank_score"] if scored else None)
+        if len(names) == MAX_TOPIC_POLICIES:
+            break
+
+    if not names:
+        return TopicList("no_match")
+    return TopicList("ok", tuple(names), tuple(scores))

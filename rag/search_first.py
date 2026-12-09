@@ -22,14 +22,17 @@ class PrefetchResult:
     sources: str = ""
 
 
-def prefetch(question: str) -> PrefetchResult:
+def prefetch(question: str, rerank_top_n: int | None = None) -> PrefetchResult:
     """Run retrieval for `question` and classify the outcome.
 
     The question is passed verbatim: the retrieval stack is tuned for natural
     language, and rewriting it into keywords measurably hurts.
+
+    `rerank_top_n` goes to search_policies; None keeps the answer path's
+    RERANKER_TOP_N. The policy-list topic search asks for every candidate.
     """
     sp._retrieval_unavailable = False
-    text = sp.search_policies(question)
+    text = sp.search_policies(question, rerank_top_n=rerank_top_n)
 
     if sp._retrieval_unavailable or text == sp.UNAVAILABLE:
         # search_policies emits the Phoenix span but never logs, so this is the
