@@ -449,6 +449,36 @@ Traces land under **Datasets & Experiments → the dataset → the experiment �
 row's trace link**, never on the Projects page: Phoenix files task spans under
 its own per-experiment project. See the gotcha table in `CLAUDE.md`.
 
+### Policy-list replay (design 2026-12-09)
+
+The list check (`POLICY_LIST_MODE`) is invisible to experiments, because eval never runs the
+router. Its gate is `scripts/replay_list_check.py`, which runs the branch's check on:
+- every message the router sent to search;
+- the 92 eval questions;
+- its own synthetic phrasings.
+
+It prints what each catch would get; topic catches run the real search and show each listed
+policy's rerank score. It's read-only and never writes the messages anywhere. The pass rules
+are in the design doc (`docs/superpowers/specs/2026-12-09-policy-list-design.md`, "Shipping"):
+rules 1–4 gate the merge (step 2), and rule 5 gates switching on (step 4), where
+`POLICY_LIST_TOPIC_MIN_SCORE` is tuned from the printed scores.
+
+```bash
+cd ~/rag
+LIST="-v /home/sa.ivanov/rag-eval/config.py:/app/config.py \
+      -v /home/sa.ivanov/rag-eval/rag:/app/rag \
+      -v /home/sa.ivanov/rag-eval/scripts:/app/scripts"
+
+# 1. Assert the branch's code is mounted: prints the list-check prompt hash.
+docker compose -f docker-compose-remote.yml run --rm $LIST --entrypoint python bot \
+  -c "from rag.run_identity import list_check_prompt_sha12; print(list_check_prompt_sha12())"
+
+# 2. Replay.
+docker compose -f docker-compose-remote.yml run --rm $LIST \
+  -e QDRANT_COLLECTION=compliance_policies_v2 -e BM25_ENABLED=true \
+  --entrypoint python bot scripts/replay_list_check.py
+```
+
 ---
 
 ## Remote Stack (Spark @ 172.20.0.22)
