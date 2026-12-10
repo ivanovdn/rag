@@ -199,8 +199,9 @@ async def _search_policies_async(query: str, top_k: int = 6) -> str:
 # LLM-facing signature `search_policies(query, top_k=6)` referenced in rag/agent.py's
 # system prompt is unchanged. `async_fn` only swaps out which coroutine actually runs.
 # The agent is tool-free (ALL_TOOLS == []), so nothing hands this tool to a model
-# today; if something does again, pin `fn_schema` first -- the keyword-only
-# `rerank_top_n` (policy-list topic search) would otherwise reach the schema.
+# today; if something does again, pin `fn_schema` and `description` first -- the
+# keyword-only `rerank_top_n` (policy-list topic search) would otherwise reach the
+# schema, and the default description (signature + docstring) names it too.
 search_policies_tool = FunctionTool.from_defaults(
     fn=search_policies,
     async_fn=_search_policies_async,

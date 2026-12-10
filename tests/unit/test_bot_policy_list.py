@@ -144,3 +144,15 @@ def test_the_record_keeps_the_models_own_kind_when_the_floor_overrides_it(monkey
     teams_bot._answer("chat1", "policies?")
     rec = teams_bot.list_checks[0]
     assert (rec["kind"], rec["model_kind"], rec["fallback"]) == ("none", "all", True)
+
+
+def test_an_unexpected_topic_search_status_is_a_build_failure(monkeypatch):
+    """Raised, not guessed at: _policy_list records it and the user gets the normal answer."""
+    monkeypatch.setattr(policy_list, "topic_policies", lambda question: TopicList("rate_limited"))
+    with pytest.raises(ValueError, match="rate_limited"):
+        bot._build_list_reply(ListKind.TOPIC, "backups", "which policies cover backups?")
+
+
+def test_a_kind_with_no_list_reply_is_a_build_failure():
+    with pytest.raises(ValueError, match="none"):
+        bot._build_list_reply(ListKind.NONE, "", "hello")
