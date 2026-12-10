@@ -79,7 +79,9 @@ def _parse_check(raw: str) -> ListCheck | None:
 
     A null or missing topic is "" (only TOPIC needs one, and resolve_list turns a
     blank one into NONE). A topic that is not a string is invalid: it would be
-    shown in the reply.
+    shown in the reply. So is a confidence outside 0..1, or a boolean: the floor
+    is the only guard between the model and a reply nobody asked for, and a
+    percentage, NaN or Infinity would pass it (NaN compares False with anything).
     """
     json_str = _extract_json(raw)
     if not json_str:
@@ -91,7 +93,12 @@ def _parse_check(raw: str) -> ListCheck | None:
             topic = ""
         if not isinstance(topic, str):
             return None
-        return ListCheck(kind=data["kind"], topic=topic, confidence=float(data["confidence"]))
+        if isinstance(data["confidence"], bool):
+            return None
+        confidence = float(data["confidence"])
+        if not 0.0 <= confidence <= 1.0:
+            return None
+        return ListCheck(kind=data["kind"], topic=topic, confidence=confidence)
     except (json.JSONDecodeError, AttributeError, KeyError, ValueError, TypeError, ValidationError):
         return None
 

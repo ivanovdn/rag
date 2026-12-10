@@ -74,11 +74,24 @@ def test_a_null_or_missing_topic_parses_to_empty():
     '{"kind": "all", "topic": ""}',                       # no confidence
     '{"kind": "topic", "topic": 5, "confidence": 0.9}',   # topic not a string
     '{"kind": "all", "topic": "", "confidence": "high"}',
+    # A confidence outside 0..1 is not one the floor can judge: a percentage, NaN
+    # and Infinity (json.loads accepts both) would all pass a 0.8 floor.
+    '{"kind": "all", "topic": "", "confidence": 95}',
+    '{"kind": "all", "topic": "", "confidence": NaN}',
+    '{"kind": "all", "topic": "", "confidence": Infinity}',
+    '{"kind": "all", "topic": "", "confidence": "1.5"}',
+    '{"kind": "all", "topic": "", "confidence": -0.1}',
+    '{"kind": "all", "topic": "", "confidence": true}',   # float(True) is 1.0
     "I think they want the list",
     '["all"]',
 ])
 def test_anything_else_does_not_parse(raw):
     assert _parse_check(raw) is None
+
+
+def test_a_confidence_of_exactly_0_or_1_parses():
+    assert _parse_check('{"kind": "all", "topic": "", "confidence": 1}').confidence == 1.0
+    assert _parse_check('{"kind": "none", "topic": "", "confidence": 0}').confidence == 0.0
 
 
 # --- check_list: one plain chat call, never raises -----------------------------------
