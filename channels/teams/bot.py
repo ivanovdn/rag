@@ -305,7 +305,7 @@ def _build_list_reply(kind, topic: str, question: str) -> tuple[list[str], _List
     # Deferred: init_observability() must run before LlamaIndex loads, as in _run_rag.
     from rag.policy_catalog import group_titles
     from rag.policy_list import ListKind, topic_policies
-    from rag.vector_store import policy_titles
+    from rag.vector_store import read_policy_titles
 
     url = settings.policies_page_url
     if kind == ListKind.WHERE:
@@ -313,7 +313,7 @@ def _build_list_reply(kind, topic: str, question: str) -> tuple[list[str], _List
             return [], None
         return [], _ListReply("policy_list", render_policy_location(url), "Policy location reply sent")
     if kind == ListKind.ALL:
-        groups = group_titles(policy_titles())
+        groups = group_titles(read_policy_titles())
         if not groups:
             raise ValueError("the collection has no policy titles")
         names = [name for _, members in groups for name in members]

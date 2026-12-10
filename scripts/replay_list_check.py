@@ -50,7 +50,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from config import settings
 from rag.policy_catalog import group_titles
 from rag.policy_list import check_list, resolve_list, topic_policies
-from rag.vector_store import policy_titles
+from rag.vector_store import read_policy_titles
 
 _TIMEOUT_S = 60
 
@@ -310,7 +310,7 @@ def main() -> None:
             _print_topic_preview(message)
 
     # 4. The "all" overview, from the live collection.
-    groups = group_titles(policy_titles())
+    groups = group_titles(read_policy_titles())
     print(f"\n== overview: {sum(len(names) for _, names in groups)} policies")
     for group, names in groups:
         print(f"{group} ({len(names)}): {', '.join(names)}")

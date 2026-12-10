@@ -79,7 +79,8 @@ def test_where_without_a_page_url_answers_normally(monkeypatch, teams_bot):
 
 def test_all_sends_the_grouped_overview(monkeypatch, teams_bot):
     _mode(monkeypatch, "on"); _check(monkeypatch, ListKind.ALL)
-    monkeypatch.setattr(vector_store, "policy_titles", lambda: ["Password Policy [Internal]", "Backup Policy [Internal]"])
+    monkeypatch.setattr(vector_store, "policy_titles", lambda: pytest.fail("the overview must not read cached titles"))
+    monkeypatch.setattr(vector_store, "read_policy_titles", lambda: ["Password Policy [Internal]", "Backup Policy [Internal]"])
     teams_bot._answer("chat1", "what policies exist")
     html, _ = teams_bot.sent[0]
     assert "Company policies (2)" in html and "Backup Policy, Password Policy" in html
@@ -117,7 +118,7 @@ def test_a_failed_build_answers_normally_and_records_the_error(monkeypatch, team
     _mode(monkeypatch, mode); _check(monkeypatch, ListKind.ALL)
     def _down():
         raise RuntimeError("qdrant down")
-    monkeypatch.setattr(vector_store, "policy_titles", _down)
+    monkeypatch.setattr(vector_store, "read_policy_titles", _down)
     teams_bot._answer("chat1", "what policies exist")
     assert teams_bot.rag_calls
     assert "RuntimeError" in teams_bot.list_checks[0]["error"] and teams_bot.list_checks[0]["served"] is False

@@ -342,14 +342,30 @@ def policy_titles() -> list[str]:
 
     The `multi_titles` rewrite prompt hands these to the LLM as the corpus's
     vocabulary. Cached per collection for the process: titles change only on
-    ingest, and a restart follows any ingest that matters. Raises on any Qdrant
-    error -- the caller treats that as a rewrite fallback, never a failed search.
+    ingest, and nothing restarts the bot after one, so a stale list costs the
+    rewrite some vocabulary until the next restart. A reply that shows the
+    titles to a user reads them with read_policy_titles() instead. Raises on any
+    Qdrant error -- the caller treats that as a rewrite fallback, never a failed search.
     """
     return list(_policy_titles(settings.qdrant_collection))
 
 
+def read_policy_titles() -> list[str]:
+    """policy_titles(), read from the collection now -- never cached.
+
+    For the policy-list overview (spec 2026-12-09): a cached list could name a
+    policy the bot no longer has. That reply is rare, and one read is a few
+    scroll pages. Raises on any Qdrant error.
+    """
+    return list(_scroll_titles(settings.qdrant_collection))
+
+
 @lru_cache(maxsize=4)
 def _policy_titles(collection: str) -> tuple[str, ...]:
+    return _scroll_titles(collection)
+
+
+def _scroll_titles(collection: str) -> tuple[str, ...]:
     client = get_qdrant_client()
     titles, offset = set(), None
     while True:
