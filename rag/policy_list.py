@@ -51,6 +51,7 @@ class ListCheck(BaseModel):
     topic: str = ""
     confidence: float
     fallback: bool = False  # True when set by the failure path, not the model
+    error: str = ""         # why the check failed (fallbacks only): a timeout, or what the output was
 
 
 # Synthetic examples only: no real message and no eval question may appear here,
@@ -74,7 +75,9 @@ Output EXACTLY one JSON object and nothing else:
 {"kind": "none|where|all|topic", "topic": "<subject, or empty>", "confidence": <number 0..1>}
 confidence is your certainty in the chosen kind; use a low value when the message is ambiguous."""
 
-_FALLBACK = ListCheck(kind=ListKind.NONE, confidence=0.0, fallback=True)
+def _failed(error: str) -> ListCheck:
+    """The failure path's result: NONE, the normal answer, with the reason kept."""
+    return ListCheck(kind=ListKind.NONE, confidence=0.0, fallback=True, error=error)
 
 # The check's own bound, like QUERY_REWRITE_TIMEOUT's: the main LLM timeout (300s
 # remote) is sized for a full answer, and this output is ~25 tokens whose failure
@@ -107,7 +110,7 @@ def _parse_check(raw: str) -> ListCheck | None:
         if not 0.0 <= confidence <= 1.0:
             return None
         return ListCheck(kind=data["kind"], topic=topic, confidence=confidence)
-    except (json.JSONDecodeError, AttributeError, KeyError, ValueError, TypeError, ValidationError):
+    except (json.JSONDecodeError, AttributeError, KeyError, ValueError, TypeError, OverflowError, ValidationError):
         return None
 
 
@@ -122,15 +125,16 @@ def check_list(text: str) -> ListCheck:
         # bound, and a failed check only means the normal answer.
         llm = get_llm(settings.router_llm_model or None, timeout=LIST_CHECK_TIMEOUT_S)
         response = llm.chat(messages)
-        check = _parse_check(str(response.message.content))
+        raw = str(response.message.content)
+        check = _parse_check(raw)
         if check is None:
             logger.warning("list check output unparseable, answering normally")
-            return _FALLBACK
+            return _failed(f"unparseable output: {raw[:80]!r}")
         return check
     except Exception as exc:
         # A list-check problem must never cost the user the normal answer.
         logger.warning("list check failed, answering normally: %s", exc)
-        return _FALLBACK
+        return _failed(f"{type(exc).__name__}: {exc}"[:200])
 
 
 def resolve_list(check: ListCheck, floor: float) -> ListKind:

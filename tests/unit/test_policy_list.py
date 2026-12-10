@@ -83,6 +83,7 @@ def test_a_null_or_missing_topic_parses_to_empty():
     '{"kind": "all", "topic": "", "confidence": "1.5"}',
     '{"kind": "all", "topic": "", "confidence": -0.1}',
     '{"kind": "all", "topic": "", "confidence": true}',   # float(True) is 1.0
+    '{"kind": "all", "topic": "", "confidence": ' + "9" * 400 + '}',  # float() overflows
     "I think they want the list",
     '["all"]',
 ])
@@ -107,16 +108,17 @@ def test_check_sends_the_prompt_and_the_message_and_returns_the_parse(monkeypatc
     assert system.content == LIST_CHECK_PROMPT and user.content == "where are the policy files"
 
 
-def test_unparseable_output_falls_back_to_none(monkeypatch):
+def test_unparseable_output_falls_back_to_none_and_says_what_it_was(monkeypatch):
     monkeypatch.setattr("rag.policy_list.get_llm", lambda model=None, timeout=None: _FakeLLM(content="sure!"))
-    assert check_list("x") == ListCheck(kind=ListKind.NONE, confidence=0.0, fallback=True)
+    assert check_list("x") == ListCheck(kind=ListKind.NONE, confidence=0.0, fallback=True,
+                                        error="unparseable output: 'sure!'")
 
 
-def test_an_llm_failure_falls_back_to_none_and_warns(monkeypatch, caplog):
-    monkeypatch.setattr("rag.resilience.time.sleep", lambda s: None)
+def test_an_llm_failure_falls_back_to_none_warns_and_says_why(monkeypatch, caplog):
     monkeypatch.setattr("rag.policy_list.get_llm", lambda model=None, timeout=None: _FakeLLM(exc=httpx.ConnectError("down")))
     with caplog.at_level(logging.WARNING, logger="rag.policy_list"):
-        assert check_list("x").fallback is True
+        check = check_list("x")
+    assert (check.fallback, check.error) == (True, "ConnectError: down")
     assert any(r.levelname == "WARNING" for r in caplog.records)
 
 
@@ -134,7 +136,6 @@ def test_the_check_is_one_attempt_under_its_own_short_timeout(monkeypatch):
         timeouts.append(timeout)
         return _HungLLM()
 
-    monkeypatch.setattr("rag.resilience.time.sleep", lambda s: None)
     monkeypatch.setattr("rag.policy_list.get_llm", _get_llm)
-    assert check_list("x").fallback is True
+    assert check_list("x").error == "TimeoutError: timed out"
     assert (timeouts, len(attempts)) == ([LIST_CHECK_TIMEOUT_S], 1)

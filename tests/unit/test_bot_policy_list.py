@@ -163,3 +163,12 @@ def test_the_record_carries_the_message(monkeypatch, teams_bot):
     _mode(monkeypatch, "watch"); _check(monkeypatch, ListKind.NONE)
     teams_bot._answer("chat1", "Can I take my laptop abroad?")
     assert teams_bot.list_checks[0]["message"] == "Can I take my laptop abroad?"
+
+
+def test_a_failed_check_answers_normally_and_records_why(monkeypatch, teams_bot):
+    """How often the check times out on the shared host is the evidence for its 20s bound."""
+    _mode(monkeypatch, "watch")
+    monkeypatch.setattr(policy_list, "check_list", lambda text: ListCheck(
+        kind=ListKind.NONE, confidence=0.0, fallback=True, error="TimeoutError: timed out"))
+    teams_bot._answer("chat1", "Got a list of the policies for me?")
+    assert teams_bot.rag_calls and teams_bot.list_checks[0]["error"] == "TimeoutError: timed out"

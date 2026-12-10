@@ -157,7 +157,8 @@ def record_list_check(
     fallback: True when the safe default (NONE) overrode the model, or the check failed.
     policies: the names the reply listed -- or, in watch mode, would have listed.
     outcome: the reply's outcome, "" when nothing would be sent; served says whether
-             it was. error: why building the reply failed, "" when it did not.
+             it was. error: why the check failed (a timeout, unparseable output) or
+             why building the reply failed; "" when neither did.
     message: the user's message in full, as record_classification records it (audit).
     The watch week reads these spans: every message caught, and what it would have got.
     """

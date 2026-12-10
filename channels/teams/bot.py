@@ -877,7 +877,8 @@ class TeamsBot:
         meta["list_kind"] = kind.value
         meta["list_confidence"] = check.confidence
 
-        names, reply, error = [], None, ""
+        # A failed check resolves to NONE, so it never reaches the build: one error slot serves both.
+        names, reply, error = [], None, check.error
         if kind != ListKind.NONE:
             try:
                 names, reply = _build_list_reply(kind, check.topic, text)
