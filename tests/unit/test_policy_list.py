@@ -5,6 +5,7 @@ import pytest
 
 from rag.policy_list import (
     LIST_CHECK_PROMPT,
+    LIST_CHECK_TIMEOUT_S,
     ListCheck,
     ListKind,
     _parse_check,
@@ -99,7 +100,7 @@ def test_a_confidence_of_exactly_0_or_1_parses():
 
 def test_check_sends_the_prompt_and_the_message_and_returns_the_parse(monkeypatch):
     llm = _FakeLLM(content='{"kind": "where", "topic": "", "confidence": 0.93}')
-    monkeypatch.setattr("rag.policy_list.get_llm", lambda model=None: llm)
+    monkeypatch.setattr("rag.policy_list.get_llm", lambda model=None, timeout=None: llm)
     check = check_list("where are the policy files")
     assert check == ListCheck(kind=ListKind.WHERE, confidence=0.93)
     system, user = llm.messages
@@ -107,13 +108,33 @@ def test_check_sends_the_prompt_and_the_message_and_returns_the_parse(monkeypatc
 
 
 def test_unparseable_output_falls_back_to_none(monkeypatch):
-    monkeypatch.setattr("rag.policy_list.get_llm", lambda model=None: _FakeLLM(content="sure!"))
+    monkeypatch.setattr("rag.policy_list.get_llm", lambda model=None, timeout=None: _FakeLLM(content="sure!"))
     assert check_list("x") == ListCheck(kind=ListKind.NONE, confidence=0.0, fallback=True)
 
 
 def test_an_llm_failure_falls_back_to_none_and_warns(monkeypatch, caplog):
     monkeypatch.setattr("rag.resilience.time.sleep", lambda s: None)
-    monkeypatch.setattr("rag.policy_list.get_llm", lambda model=None: _FakeLLM(exc=httpx.ConnectError("down")))
+    monkeypatch.setattr("rag.policy_list.get_llm", lambda model=None, timeout=None: _FakeLLM(exc=httpx.ConnectError("down")))
     with caplog.at_level(logging.WARNING, logger="rag.policy_list"):
         assert check_list("x").fallback is True
     assert any(r.levelname == "WARNING" for r in caplog.records)
+
+
+def test_the_check_is_one_attempt_under_its_own_short_timeout(monkeypatch):
+    """A hung LLM host costs a question at most LIST_CHECK_TIMEOUT_S before the
+    normal answer -- not the 300s request timeout four times over, on the one worker."""
+    timeouts, attempts = [], []
+
+    class _HungLLM:
+        def chat(self, messages):
+            attempts.append(messages)
+            raise TimeoutError("timed out")
+
+    def _get_llm(model=None, timeout=None):
+        timeouts.append(timeout)
+        return _HungLLM()
+
+    monkeypatch.setattr("rag.resilience.time.sleep", lambda s: None)
+    monkeypatch.setattr("rag.policy_list.get_llm", _get_llm)
+    assert check_list("x").fallback is True
+    assert (timeouts, len(attempts)) == ([LIST_CHECK_TIMEOUT_S], 1)

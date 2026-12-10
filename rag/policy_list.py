@@ -9,10 +9,12 @@ the collection's titles; the model never writes a list.
 The check can only take a message away from the normal search when it is
 confident: a fallback, a confidence under POLICY_LIST_CONFIDENCE_FLOOR, or a
 topic with no subject all resolve to NONE (resolve_list), and any failure
-answers normally. It uses exactly rag/router.py's shape -- one plain chat()
-call, no JSON mode, structured output or tools -- because constrained decoding
-is one of the five conditions of the Ollama crash on the shared host (CLAUDE.md
-gotchas).
+answers normally. It uses rag/router.py's shape -- one plain chat() call, no
+JSON mode, structured output or tools -- because constrained decoding is one of
+the five conditions of the Ollama crash on the shared host (CLAUDE.md gotchas).
+Unlike the router, it makes one attempt under its own short timeout, as the
+query rewrite does: it runs on every in_scope message, and its failure costs
+nothing but the list reply.
 """
 
 import json
@@ -27,7 +29,6 @@ import rag.tools.search_policies as sp  # module globals: never from-import them
 from config import settings
 from rag.agent import get_llm
 from rag.policy_catalog import display_name
-from rag.resilience import retry_transient
 from rag.response import _extract_json  # the router's tolerant JSON extractor
 from rag.search_first import prefetch
 
@@ -73,6 +74,11 @@ confidence is your certainty in the chosen kind; use a low value when the messag
 
 _FALLBACK = ListCheck(kind=ListKind.NONE, confidence=0.0, fallback=True)
 
+# The check's own bound, like QUERY_REWRITE_TIMEOUT's: the main LLM timeout (300s
+# remote) is sized for a full answer, and this output is ~25 tokens whose failure
+# costs nothing -- the message is answered normally.
+LIST_CHECK_TIMEOUT_S = 20
+
 
 def _parse_check(raw: str) -> ListCheck | None:
     """Parse the check's JSON output; None if unparseable or invalid.
@@ -110,8 +116,10 @@ def check_list(text: str) -> ListCheck:
         ChatMessage(role=MessageRole.USER, content=text),
     ]
     try:
-        llm = get_llm(settings.router_llm_model or None)
-        response = retry_transient(lambda: llm.chat(messages))
+        # One bounded attempt, not retry_transient: retries would multiply the
+        # bound, and a failed check only means the normal answer.
+        llm = get_llm(settings.router_llm_model or None, timeout=LIST_CHECK_TIMEOUT_S)
+        response = llm.chat(messages)
         check = _parse_check(str(response.message.content))
         if check is None:
             logger.warning("list check output unparseable, answering normally")
