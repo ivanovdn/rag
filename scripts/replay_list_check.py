@@ -366,15 +366,18 @@ def main() -> None:
             print(_catch_line(message, v.kind, v.confidence, v.topic))
             _print_topic_preview(message)
 
+    # Every check is done. The gate's total comes before the overview, whose Qdrant
+    # read is the last thing that can fail -- and would take the total with it.
+    failed_total = sum(1 for verdict in results.values() if verdict.error)
+    print(f"\nfailed checks in all: {failed_total} (rules 1-4 count only at 0: rerun until then)")
+
     # 4. The "all" overview, from the live collection.
     groups = group_titles(read_policy_titles())
     print(f"\n== overview: {sum(len(names) for _, names in groups)} policies")
     for group, names in groups:
         print(f"{group} ({len(names)}): {', '.join(names)}")
 
-    failed_total = sum(1 for verdict in results.values() if verdict.error)
-    print(f"\nfailed checks in all: {failed_total} (rules 1-4 count only at 0: rerun until then)")
-    print("rule 5 (before on): every policy listed under a topic catch is related to its subject; "
+    print("\nrule 5 (before on): every policy listed under a topic catch is related to its subject; "
           "else raise POLICY_LIST_TOPIC_MIN_SCORE")
 
 

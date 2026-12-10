@@ -1,6 +1,8 @@
 import json
 import sys
 
+import pytest
+
 import scripts.replay_list_check as replay
 from rag.policy_list import LIST_CHECK_PROMPT, ListCheck, ListKind, TopicList
 from scripts.replay_list_check import (
@@ -104,64 +106,139 @@ def test_fetch_classifications_stops_at_the_limit_and_says_older_spans_remain(mo
     assert "first: 2" in queries[1]
 
 
+def test_fetch_classifications_at_exactly_the_limit_with_nothing_older_says_so(monkeypatch):
+    """Phoenix's hasNextPage decides, not the count: no false alarm when the history is exactly --limit."""
+    _phoenix(monkeypatch, [
+        {"pageInfo": {"hasNextPage": False, "endCursor": None}, "edges": [_edge("2026-12-09", "a"), _edge("2026-12-08", "b")]},
+    ])
+    rows, more = fetch_classifications("http://phoenix.test", "compliance-bot", limit=2)
+    assert (len(rows), more) == (2, False)
+
+
 # --- main(): every section, end to end ------------------------------------------------
 
 REAL = [  # newest first, as Phoenix returns them
     {"start_time": "2026-12-09T10:00:00", "message": "which policies exist", "category": "in_scope"},
     {"start_time": "2026-12-09T09:00:00", "message": "which policies cover backups", "category": "in_scope"},
+    {"start_time": "2026-12-09T08:30:00", "message": "which policies cover penguins", "category": "in_scope"},
     {"start_time": "2026-12-09T08:00:00", "message": "policies?", "category": "in_scope"},
     {"start_time": "2026-12-09T07:00:00", "message": "policy subjects", "category": "in_scope"},
     {"start_time": "2026-12-09T06:00:00", "message": "a flaky question", "category": "in_scope"},
     {"start_time": "2026-12-09T05:00:00", "message": "is vpn required", "category": "in_scope"},
 ]
+SYNTHETIC_TOPIC_ASK = next(message for message, kind in SYNTHETIC_LIST_ASKS if kind == "topic")
+SYNTHETIC_FLAKY_ASK = SYNTHETIC_LIST_ASKS[0][0]
 VERDICTS = {  # what the model says; every other message gets a confident none
     "which policies exist": ListCheck(kind=ListKind.ALL, confidence=0.95),
     "which policies cover backups": ListCheck(kind=ListKind.TOPIC, topic="backups", confidence=0.9),
+    "which policies cover penguins": ListCheck(kind=ListKind.TOPIC, topic="penguins", confidence=0.9),
     "policies?": ListCheck(kind=ListKind.ALL, confidence=0.7),                      # under the floor
     "policy subjects": ListCheck(kind=ListKind.TOPIC, topic=" ", confidence=0.95),  # blank topic
     SYNTHETIC_RULE_QUESTIONS[0]: ListCheck(kind=ListKind.ALL, confidence=0.9),      # a caught rule question
+    SYNTHETIC_TOPIC_ASK: ListCheck(kind=ListKind.TOPIC, topic="security", confidence=0.9),
 }
+FLAKY = ("a flaky question", "a flaky eval question", SYNTHETIC_FLAKY_ASK)  # fail on every attempt
 FAILED = ListCheck(kind=ListKind.NONE, confidence=0.0, fallback=True, error="TimeoutError: timed out")
+PREVIEWS = {  # what each topic search finds
+    "which policies cover backups": TopicList("ok", ("Backup Policy",), (0.912,)),
+    "which policies cover penguins": TopicList("no_match"),
+    SYNTHETIC_TOPIC_ASK: TopicList("ok", ("Acceptable Use Policy",), (None,)),  # the reranker's fallback: unscored
+}
 
 
-def _run_main(monkeypatch, capsys, more=False):
-    """main() end to end, every input and the LLM stubbed: nothing else executes it."""
-    asked = []
-
-    def _check_list(message):
+def _model(asked):
+    def check_list(message):
         asked.append(message)
-        if message == "a flaky question":
+        if message in FLAKY:
             return FAILED
         return VERDICTS.get(message, ListCheck(kind=ListKind.NONE, confidence=0.95))
+    return check_list
 
+
+def _stub_main(monkeypatch, *argv, more=False, check_list=None, titles=lambda: ["Backup Policy [Internal]"]):
+    """Every input and the LLM stubbed for main(). Returns the messages the check was asked about."""
+    asked = []
     monkeypatch.setattr(replay, "fetch_classifications", lambda url, project, limit: (REAL, more))
-    monkeypatch.setattr(replay, "fetch_dataset_questions", lambda url, name: ["Can I install software?"])
-    monkeypatch.setattr(replay, "check_list", _check_list)
-    monkeypatch.setattr(replay, "topic_policies", lambda message: TopicList("ok", ("Backup Policy",), (0.912,)))
-    monkeypatch.setattr(replay, "read_policy_titles", lambda: ["Backup Policy [Internal]"])
-    monkeypatch.setattr(sys, "argv", ["replay_list_check.py", "--floor", "0.8", "--datasets", "chatbot-test-v2"])
+    monkeypatch.setattr(replay, "fetch_dataset_questions",
+                        lambda url, name: ["Can I install software?", "a flaky eval question"])
+    monkeypatch.setattr(replay, "check_list", check_list or _model(asked))
+    monkeypatch.setattr(replay, "topic_policies", lambda message: PREVIEWS[message])
+    monkeypatch.setattr(replay, "read_policy_titles", titles)
+    monkeypatch.setattr(sys, "argv", ["replay_list_check.py", "--floor", "0.8", "--datasets", "chatbot-test-v2", *argv])
+    return asked
+
+
+def _run_main(monkeypatch, capsys, *argv, **stubs):
+    """main() end to end -- nothing else executes it. Returns its output and the messages checked."""
+    asked = _stub_main(monkeypatch, *argv, **stubs)
     replay.main()
     return capsys.readouterr().out, asked
 
 
+def _section(out, header):
+    """The output from the '== <header>' line up to the next '== ' line."""
+    return next(part for part in out.split("\n== ") if part.startswith(header))
+
+
 def test_the_replay_runs_every_section_end_to_end(monkeypatch, capsys):
     out, _ = _run_main(monkeypatch, capsys)
-    assert "== real in_scope messages: 6 unique, 2 caught" in out
-    assert "- Backup Policy (0.912)" in out  # the real topic catch's preview
-    assert "(under the floor)" in out and "(blank topic)" in out
-    assert "== dataset chatbot-test-v2: 1 questions" in out and "== overview: 1 policies" in out
-    assert "synthetic rule questions caught: 1" in out and "caught: all" in out
+    real = _section(out, "real in_scope messages")
+    assert real.startswith("real in_scope messages: 7 unique, 3 caught")
+    assert "- Backup Policy (0.912)" in real and "-> no_match" in real  # topic previews: found, and none
+    assert "(under the floor)" in real and "(blank topic)" in real
+    assert "== dataset chatbot-test-v2: 2 questions" in out and "== overview: 1 policies" in out
+    synthetic = _section(out, "synthetic")
+    assert "synthetic rule questions caught: 1" in synthetic and "caught: all" in synthetic
+    assert "- Acceptable Use Policy (–)" in synthetic  # a synthetic topic preview, unscored
     assert "older classification spans" not in out
 
 
-def test_a_failed_check_is_retried_once_then_reported_never_counted_as_none(monkeypatch, capsys):
+def test_every_source_lists_its_failed_checks_and_the_total_counts_each_once(monkeypatch, capsys):
     out, asked = _run_main(monkeypatch, capsys)
-    assert asked.count("a flaky question") == 2
-    assert "failed checks (no verdict, after one retry): 1" in out and "TimeoutError: timed out" in out
-    assert "failed checks in all: 1" in out
+    assert [asked.count(message) for message in FLAKY] == [2, 2, 2]  # one retry each
+    assert "'a flaky question': TimeoutError: timed out" in _section(out, "real in_scope messages")
+    assert "'a flaky eval question': TimeoutError: timed out" in _section(out, "dataset chatbot-test-v2")
+    synthetic = _section(out, "synthetic")
+    assert f"{SYNTHETIC_FLAKY_ASK!r}: TimeoutError: timed out" in synthetic
+    assert "check failed: TimeoutError: timed out" in synthetic  # its miss line says why
+    assert "failed checks in all: 3" in out
 
 
-def test_the_replay_says_when_the_limit_left_older_spans_unread(monkeypatch, capsys):
+def test_a_check_that_fails_once_is_judged_by_its_retry(monkeypatch, capsys):
+    """A blip must not hide a catch: the retry's verdict replaces the failure."""
+    asked = []
+    model = _model(asked)
+
+    def check_list(message):
+        if message == "a flaky question" and asked.count(message) >= 1:
+            return ListCheck(kind=ListKind.ALL, confidence=0.95)
+        return model(message)
+
+    out, _ = _run_main(monkeypatch, capsys, check_list=check_list)
+    assert _section(out, "real in_scope messages").startswith("real in_scope messages: 7 unique, 4 caught")
+    assert "failed checks in all: 2" in out
+
+
+def test_the_limit_note_names_the_cap_that_left_older_spans_unread(monkeypatch, capsys):
     """Rules 2 and 3 judge every real message."""
-    out, _ = _run_main(monkeypatch, capsys, more=True)
-    assert "older classification spans were not read" in out
+    out, _ = _run_main(monkeypatch, capsys, "--limit", "7", more=True)
+    assert "note: --limit 7 stopped the read; older classification spans were not read" in out
+
+
+def test_a_limit_below_one_is_refused_before_anything_is_read(monkeypatch):
+    """Phoenix reads `first: 0` as no limit at all: the cap would silently become a full read."""
+    monkeypatch.setattr(replay, "fetch_classifications", lambda *args: pytest.fail("read before refusing"))
+    monkeypatch.setattr(sys, "argv", ["replay_list_check.py", "--limit", "0"])
+    with pytest.raises(SystemExit):
+        replay.main()
+
+
+def test_the_failed_total_is_printed_before_the_overview_can_fail(monkeypatch, capsys):
+    """The overview reads Qdrant last; an error there must not take the gate's total with it."""
+    def _down():
+        raise RuntimeError("qdrant down")
+
+    _stub_main(monkeypatch, titles=_down)
+    with pytest.raises(RuntimeError):
+        replay.main()
+    assert "failed checks in all: 3" in capsys.readouterr().out

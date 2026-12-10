@@ -462,8 +462,9 @@ policy's rerank score. Under each source it also lists:
 - **near misses:** messages the model gave a list kind that still get the normal answer, marked
   "under the floor" (a floor problem, not a prompt problem) or "blank topic";
 - **failed checks:** no verdict at all (a timeout or unparseable output, after one retry).
-  Rules 1–4 count only when the last lines say `failed checks in all: 0`; otherwise run step 2
-  again.
+  Rules 1–4 count only when the line `failed checks in all: 0` appears; otherwise run step 2
+  again. If the same message fails again, its error decides: a timeout points at the host (run
+  again later); unparseable output is a prompt problem, handled like a failed rule.
 
 It reads the whole classification history (`--limit N` caps it and says so). It's read-only and
 never writes the messages anywhere. The pass rules

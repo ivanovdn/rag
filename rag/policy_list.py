@@ -75,9 +75,11 @@ Output EXACTLY one JSON object and nothing else:
 {"kind": "none|where|all|topic", "topic": "<subject, or empty>", "confidence": <number 0..1>}
 confidence is your certainty in the chosen kind; use a low value when the message is ambiguous."""
 
+
 def _failed(error: str) -> ListCheck:
     """The failure path's result: NONE, the normal answer, with the reason kept."""
     return ListCheck(kind=ListKind.NONE, confidence=0.0, fallback=True, error=error)
+
 
 # The check's own bound, like QUERY_REWRITE_TIMEOUT's: the main LLM timeout (300s
 # remote) is sized for a full answer, and this output is ~25 tokens whose failure

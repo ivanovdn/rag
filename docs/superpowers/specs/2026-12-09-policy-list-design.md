@@ -242,8 +242,8 @@ list check (new; only when POLICY_LIST_MODE is watch or on)
   - the message, in full, as the router's span does;
   - the policy names listed or that would be listed;
   - whether the reply was served;
-  - the error, when building failed.
-- **The topic search runs inside a `topic_policies` span,** so its embed/search/rerank spans are told apart from the answer's.
+  - the error: why the check failed (a timeout, or what the unparseable output was), or why building the reply failed.
+- **The topic search runs inside a `topic_policies` span** that records the question it searched, so its embed/search/rerank spans are told apart from the answer's.
 - **Root metadata** gains `list_kind` and `list_confidence` whenever the check ran.
 - **A served list reply** has outcome `policy_list`, status OK, and metadata `policies_listed`. It is not a failed outcome.
 
@@ -274,7 +274,7 @@ list check (new; only when POLICY_LIST_MODE is watch or on)
      3. At least 6 of the 7 real list strings in "Why" are caught with the expected kind (the first three `where`, the next three `all`, the last `topic`).
      4. At least 80% of the synthetic list asks are caught with the right kind, and no synthetic rule question is caught.
 
-     Rules 1–4 count only when "failed checks in all" is 0: a failed check is no verdict, and counting it as `none` would pass rules 1 and 2 without judging the message. Otherwise run again.
+     Rules 1–4 count only when "failed checks in all" is 0: a failed check is no verdict, and counting it as `none` would pass rules 1 and 2 without judging the message. Otherwise run again. If the same message fails again, its error decides: a timeout points at the host, so run again later; unparseable output is a prompt problem, handled like a failed rule.
 
      If any rule fails, the prompt or the confidence floor changes and the replay runs again. The branch doesn't merge until it passes. The model on the shared host isn't reproducible from run to run, so one passing run is the gate and the watch week is the check.
 
