@@ -7,16 +7,18 @@ because eval never runs the router. This is its measurement. It reads:
     spans; a message is judged by its newest recording);
   - the questions of the Phoenix datasets named by --datasets (the 92 eval questions);
   - SYNTHETIC_LIST_ASKS and SYNTHETIC_RULE_QUESTIONS below.
-For every catch it prints the kind, confidence and topic, and for a `topic` catch the
-policies its reply would list, each with its best rerank score -- the topic search
-runs for real, so this previews actual replies. Under each source it lists the near
-misses (a list kind the model gave that resolved to none: under the floor, or a topic
+For every catch it prints the kind, confidence and topic. While topic lists are on, a
+`topic` catch also shows the policies its reply would list, each with its best rerank
+score -- the topic search runs for real, so this previews actual replies. They ship off
+(config.POLICY_LIST_TOPICS), so a topic verdict is a near miss instead, and rule 4
+counts only the kinds served. Under each source it lists the near misses (a list kind
+the model gave that resolved to none: under the floor, topic lists off, or a topic
 with no subject) and the failed checks (no verdict: a timeout or unparseable output,
 after one retry). Then the "all" overview, from the live collection.
 
 The pass rules are in docs/superpowers/specs/2026-12-09-policy-list-design.md,
-"Shipping": rules 1-4 gate the merge (step 2); rule 5 gates switching on (step 4),
-where POLICY_LIST_TOPIC_MIN_SCORE is tuned from the printed scores. The script
+"Shipping": rules 1-4 gate the merge (step 2); rule 5 gates switching on (step 4) once
+topic lists are on, where POLICY_LIST_TOPIC_MIN_SCORE is tuned from the printed scores. The script
 applies none of them -- it always exits 0, and the rule is applied by reading.
 Rules 1-4 count only when "failed checks in all" is 0: a failed check is no verdict,
 and counting it as none would pass rules 1 and 2 without judging the message.
@@ -285,7 +287,12 @@ def _print_unjudged(messages: Sequence[str], check: Check, floor: float) -> None
     near = find_near_misses(messages, check)
     print(f"near misses (the model said a list kind; resolved to none): {len(near)}")
     for message, model_kind, confidence, topic in near:
-        why = "under the floor" if confidence < floor else "blank topic"
+        if confidence < floor:
+            why = "under the floor"
+        elif model_kind == "topic" and not settings.policy_list_topics:
+            why = "topic lists off"
+        else:
+            why = "blank topic"
         print(f"  {_catch_line(message, model_kind, confidence, topic)}  ({why})")
     failed = find_failed(messages, check)
     print(f"failed checks (no verdict, after one retry): {len(failed)} (rule: 0)")
@@ -337,8 +344,9 @@ def main() -> None:
                                        raw.kind.value, raw.error)
         return results[message]
 
-    print(f"list-check floor: {args.floor}  topic floor (POLICY_LIST_TOPIC_MIN_SCORE): "
-          f"{settings.policy_list_topic_min_score}")
+    topics = settings.policy_list_topics
+    print(f"list-check floor: {args.floor}  topic lists: {'on' if topics else 'off'}"
+          + (f"  topic floor (POLICY_LIST_TOPIC_MIN_SCORE): {settings.policy_list_topic_min_score}" if topics else ""))
 
     # 1. Real messages (rules 2 and 3).
     catches = find_catches(real, check)
@@ -363,11 +371,15 @@ def main() -> None:
         print(f"eval catches: {len(caught)} (rule: 0)")
         _print_unjudged(questions, check, args.floor)
 
-    # 3. Synthetic phrasings (rule 4), then the topic previews (rule 5).
-    right, total, missed, rules_caught = synthetic_report(SYNTHETIC_LIST_ASKS, SYNTHETIC_RULE_QUESTIONS, check)
+    # 3. Synthetic phrasings (rule 4), then the topic previews (rule 5). Rule 4 counts the
+    # kinds served: while topic lists are off, a topic ask's verdict gets the normal
+    # answer and shows among the near misses instead.
+    served_asks = tuple((m, k) for m, k in SYNTHETIC_LIST_ASKS if k != "topic" or topics)
+    right, total, missed, rules_caught = synthetic_report(served_asks, SYNTHETIC_RULE_QUESTIONS, check)
     expected = dict(SYNTHETIC_LIST_ASKS)
     print("\n== synthetic")
-    print(f"synthetic list asks caught with the right kind: {right}/{total} (rule: >= 80%)")
+    print(f"synthetic list asks caught with the right kind: {right}/{total} (rule: >= 80%"
+          + ("" if topics else "; topic asks are not counted while topic lists are off") + ")")
     for message in missed:
         v = check(message)
         said = f"check failed: {v.error}" if v.error else f"model said {v.model_kind}"
@@ -378,12 +390,13 @@ def main() -> None:
         v = check(message)
         print(f"  caught: {_catch_line(message, v.kind, v.confidence, v.topic)}")
     _print_unjudged([m for m, _ in SYNTHETIC_LIST_ASKS] + list(SYNTHETIC_RULE_QUESTIONS), check, args.floor)
-    print("synthetic topic previews:")
-    for message, _ in SYNTHETIC_LIST_ASKS:
-        v = check(message)
-        if v.kind == "topic":
-            print(_catch_line(message, v.kind, v.confidence, v.topic))
-            _print_topic_preview(message)
+    if topics:
+        print("synthetic topic previews:")
+        for message, _ in SYNTHETIC_LIST_ASKS:
+            v = check(message)
+            if v.kind == "topic":
+                print(_catch_line(message, v.kind, v.confidence, v.topic))
+                _print_topic_preview(message)
 
     # Every check is done. The gate's total comes before the overview, whose Qdrant
     # read is the last thing that can fail -- and would take the total with it.
@@ -396,8 +409,11 @@ def main() -> None:
     for group, names in groups:
         print(f"{group} ({len(names)}): {', '.join(names)}")
 
-    print("\nrule 5 (before on): every policy listed under a topic catch is related to its subject; "
-          "else raise POLICY_LIST_TOPIC_MIN_SCORE")
+    if topics:
+        print("\nrule 5 (before on): every policy listed under a topic catch is related to its subject; "
+              "else raise POLICY_LIST_TOPIC_MIN_SCORE")
+    else:
+        print("\nrule 5: topic lists are off, so it waits for the change that turns them on")
 
 
 if __name__ == "__main__":

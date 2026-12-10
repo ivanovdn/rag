@@ -1,6 +1,7 @@
 import pytest
 
 import channels.teams.bot as bot
+import config
 import rag.observability as obs
 import rag.policy_list as policy_list
 import rag.router as router
@@ -33,6 +34,11 @@ def _mode(monkeypatch, mode):
 
 def _check(monkeypatch, kind, topic="", confidence=0.95):
     monkeypatch.setattr(policy_list, "check_list", lambda text: ListCheck(kind=kind, topic=topic, confidence=confidence))
+
+
+def _topics_on(monkeypatch):
+    """Topic lists ship off; these tests exercise the path that serves them."""
+    monkeypatch.setattr(config, "POLICY_LIST_TOPICS", True)
 
 
 def _no_check(monkeypatch):
@@ -90,7 +96,7 @@ def test_all_sends_the_grouped_overview(monkeypatch, teams_bot):
 
 
 def test_topic_lists_what_the_search_found(monkeypatch, teams_bot):
-    _mode(monkeypatch, "on"); _check(monkeypatch, ListKind.TOPIC, topic="backups")
+    _mode(monkeypatch, "on"); _topics_on(monkeypatch); _check(monkeypatch, ListKind.TOPIC, topic="backups")
     monkeypatch.setattr(policy_list, "topic_policies", lambda q: TopicList("ok", ("Backup Policy",)))
     teams_bot._answer("chat1", "which policies cover backups")
     html, _ = teams_bot.sent[0]
@@ -98,7 +104,7 @@ def test_topic_lists_what_the_search_found(monkeypatch, teams_bot):
 
 
 def test_topic_with_no_match_says_so(monkeypatch, teams_bot):
-    _mode(monkeypatch, "on"); _check(monkeypatch, ListKind.TOPIC, topic="penguins")
+    _mode(monkeypatch, "on"); _topics_on(monkeypatch); _check(monkeypatch, ListKind.TOPIC, topic="penguins")
     monkeypatch.setattr(policy_list, "topic_policies", lambda q: TopicList("no_match"))
     teams_bot._answer("chat1", "which policies cover penguins")
     assert "couldn't find policies on" in teams_bot.sent[0][0] and teams_bot.finished[0][1] == "policy_list"
@@ -106,11 +112,24 @@ def test_topic_with_no_match_says_so(monkeypatch, teams_bot):
 
 
 def test_topic_with_search_down_sends_the_unavailable_notice_with_retry(monkeypatch, teams_bot):
-    _mode(monkeypatch, "on"); _check(monkeypatch, ListKind.TOPIC, topic="backups")
+    _mode(monkeypatch, "on"); _topics_on(monkeypatch); _check(monkeypatch, ListKind.TOPIC, topic="backups")
     monkeypatch.setattr(policy_list, "topic_policies", lambda q: TopicList("unavailable"))
     teams_bot._answer("chat1", "which policies cover backups")
     assert teams_bot.sent == [(render_unavailable(), True)] and teams_bot.finished[0][1] == "unavailable"
     assert teams_bot.rag_calls == []
+
+
+@pytest.mark.parametrize("mode", ["watch", "on"])
+def test_a_topic_catch_answers_normally_while_topic_lists_are_off(monkeypatch, teams_bot, mode):
+    """They ship off: no topic search, the normal answer, and the span keeps the model's verdict."""
+    _mode(monkeypatch, mode); _check(monkeypatch, ListKind.TOPIC, topic="backups")
+    monkeypatch.setattr(policy_list, "topic_policies", lambda q: pytest.fail("no topic search while topic lists are off"))
+    teams_bot._answer("chat1", "which policies cover backups")
+    assert teams_bot.rag_calls == ["which policies cover backups"]
+    rec = teams_bot.list_checks[0]
+    assert (rec["kind"], rec["model_kind"], rec["topic"], rec["fallback"], rec["served"]) == (
+        "none", "topic", "backups", True, False)
+    assert teams_bot.finished[0][0]["list_kind"] == "none"
 
 
 @pytest.mark.parametrize("mode", ["watch", "on"])
@@ -125,7 +144,7 @@ def test_a_failed_build_answers_normally_and_records_the_error(monkeypatch, team
 
 
 def test_watch_builds_and_records_the_reply_but_answers_normally(monkeypatch, teams_bot):
-    _mode(monkeypatch, "watch"); _check(monkeypatch, ListKind.TOPIC, topic="backups")
+    _mode(monkeypatch, "watch"); _topics_on(monkeypatch); _check(monkeypatch, ListKind.TOPIC, topic="backups")
     monkeypatch.setattr(policy_list, "topic_policies", lambda q: TopicList("ok", ("Backup Policy",)))
     teams_bot._answer("chat1", "which policies cover backups")
     assert teams_bot.rag_calls

@@ -3,6 +3,7 @@ import sys
 
 import pytest
 
+import config
 import scripts.replay_list_check as replay
 from rag.policy_list import LIST_CHECK_PROMPT, ListCheck, ListKind, TopicList
 from scripts.replay_list_check import (
@@ -162,14 +163,19 @@ def _model(asked):
     return check_list
 
 
-def _stub_main(monkeypatch, *argv, more=False, check_list=None, titles=lambda: ["Backup Policy [Internal]"]):
-    """Every input and the LLM stubbed for main(). Returns the messages the check was asked about."""
+def _stub_main(monkeypatch, *argv, more=False, check_list=None, titles=lambda: ["Backup Policy [Internal]"], topics=True):
+    """Every input and the LLM stubbed for main(). Returns the messages the check was asked about.
+
+    topics: whether topic lists are served. They ship off; on exercises the replay's topic
+    path (previews, rule 5) for the change that turns them on."""
     asked = []
+    monkeypatch.setattr(config, "POLICY_LIST_TOPICS", topics)
     monkeypatch.setattr(replay, "fetch_classifications", lambda url, project, limit: (REAL, more))
     monkeypatch.setattr(replay, "fetch_dataset_questions",
                         lambda url, name: ["Can I install software?", "a flaky eval question"])
     monkeypatch.setattr(replay, "check_list", check_list or _model(asked))
-    monkeypatch.setattr(replay, "topic_policies", lambda message: PREVIEWS[message])
+    monkeypatch.setattr(replay, "topic_policies", (lambda message: PREVIEWS[message]) if topics else
+                        (lambda message: pytest.fail("no topic search while topic lists are off")))
     monkeypatch.setattr(replay, "read_policy_titles", titles)
     monkeypatch.setattr(sys, "argv", ["replay_list_check.py", "--floor", "0.8", "--datasets", "chatbot-test-v2", *argv])
     return asked
@@ -189,6 +195,7 @@ def _section(out, header):
 
 def test_the_replay_runs_every_section_end_to_end(monkeypatch, capsys):
     out, _ = _run_main(monkeypatch, capsys)
+    assert "topic lists: on" in out.splitlines()[0] and "rule 5 (before on)" in out
     real = _section(out, "real in_scope messages")
     assert real.startswith("real in_scope messages: 7 unique, 3 caught")
     assert "- Backup Policy (0.912)" in real and "-> no_match" in real  # topic previews: found, and none
@@ -198,6 +205,26 @@ def test_the_replay_runs_every_section_end_to_end(monkeypatch, capsys):
     assert "synthetic rule questions caught: 1" in synthetic and "caught: all" in synthetic
     assert "- Acceptable Use Policy (–)" in synthetic  # a synthetic topic preview, unscored
     assert "older classification spans" not in out
+
+
+def test_with_topic_lists_off_a_topic_verdict_is_a_near_miss_and_nothing_is_searched(monkeypatch, capsys):
+    """They ship off: a topic verdict gets the normal answer -- no catch, no preview, no search."""
+    out, _ = _run_main(monkeypatch, capsys, topics=False)
+    assert "topic lists: off" in out.splitlines()[0]
+    real = _section(out, "real in_scope messages")
+    assert real.startswith("real in_scope messages: 7 unique, 1 caught")
+    assert "'which policies cover backups'  (topic lists off)" in real
+    assert "'policies?'  (under the floor)" in real  # the floor is still named first
+    assert "synthetic topic previews" not in out and "- Backup Policy" not in out
+
+
+def test_with_topic_lists_off_rule_4_counts_the_served_kinds_and_rule_5_waits(monkeypatch, capsys):
+    out, _ = _run_main(monkeypatch, capsys, topics=False)
+    synthetic = _section(out, "synthetic")
+    served = sum(1 for _, kind in SYNTHETIC_LIST_ASKS if kind != "topic")
+    assert f"synthetic list asks caught with the right kind: 0/{served}" in synthetic
+    assert f"{SYNTHETIC_TOPIC_ASK!r}  (topic lists off)" in synthetic
+    assert "rule 5: topic lists are off" in out and "rule 5 (before on)" not in out
 
 
 def test_every_source_lists_its_failed_checks_and_the_total_counts_each_once(monkeypatch, capsys):

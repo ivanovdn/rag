@@ -2,6 +2,8 @@
 
 Status: draft for the owner's review, 2026-12-09. The policies-page link will be supplied later; the design works without it.
 
+**Shipped scope (the owner, 2026-12-10): `where` and `all`.** The `topic` kind is designed below but ships off (`config.POLICY_LIST_TOPICS`): the merge replay caught ordinary questions as topic asks, and no prompt wording fixed that without moving another boundary. See "Settled after the replays".
+
 ## Why
 
 **Some employees ask the bot for the policies themselves, not for a rule.**
@@ -276,13 +278,16 @@ list check (new; only when POLICY_LIST_MODE is watch or on)
 
      Rules 1–4 count only when "failed checks in all" is 0: a failed check is no verdict, and counting it as `none` would pass rules 1 and 2 without judging the message. Otherwise run again. If the same message fails again, its error decides: a timeout points at the host, so run again later; unparseable output is a prompt problem, handled like a failed rule.
 
+     **While topic lists are off,** a `topic` verdict is a near miss, not a catch: rule 3 counts the six `where` and `all` strings and needs at least 5 of them, and rule 4 counts the synthetic `where` and `all` asks.
+
      If any rule fails, the prompt or the confidence floor changes and the replay runs again. The branch doesn't merge until it passes. The model on the shared host isn't reproducible from run to run, so one passing run is the gate and the watch week is the check.
 
      These rules gate the classifier only. What a topic list contains is judged at step 4: with the mode `off` or `watch` no list is sent, and the topic floor is an `.env` setting, not code.
 3. **Watch week.** Deploy with `POLICY_LIST_MODE=watch`. Once a day, read every `list_check` span whose kind isn't `none`, with its message and would-be reply.
    - A rule question caught sends the prompt back to step 2.
-   - A would-be topic list naming an unrelated policy is noted for step 4.
-4. **On.** Before switching, re-run the replay so it covers the watch week's messages, and apply rule 5:
+   - A would-be topic list naming an unrelated policy is noted for step 4 (once topic lists are on).
+   - While topic lists are off, the spans whose model kind is `topic` are the evidence for the change that turns them on.
+4. **On.** Before switching, re-run the replay so it covers the watch week's messages. Once topic lists are on, also apply rule 5:
    - **Rule 5:** every policy listed for a real or synthetic `topic` catch is related to its subject when read.
    - **If an unrelated policy is listed:** raise `POLICY_LIST_TOPIC_MIN_SCORE` in `.env` above its score but below the related ones' scores, then re-run.
 
@@ -294,7 +299,8 @@ list check (new; only when POLICY_LIST_MODE is watch or on)
   - the three kinds and their replies (the sketches);
   - approach B;
   - the link is a setting to be filled in later;
-  - write the spec and the plan now.
+  - write the spec and the plan now;
+  - ship `where` and `all` only, after two failed replays; topic lists come back as their own change (2026-12-10).
 - **My calls, open to the owner's correction:**
   - the boundary rules in the list check's prompt, including that "which policy covers X?" and "do we have a policy on X?" keep the normal answer, and that "where is <one policy>" is a `where`;
   - the topic search runs on the user's message, not the extracted topic;
@@ -323,12 +329,11 @@ list check (new; only when POLICY_LIST_MODE is watch or on)
   - **A failed check is no verdict, never a `none`.** The span records why it failed; the replay retries it once, lists those still failing, and rules 1–4 count only at zero failures.
   - **The trace text's link pattern matches only the renderer's own link shape.** A general pattern backtracked on user text that an escalation reply echoes, stalling the one worker for up to a minute on a large paste.
   - **The `topic_policies` span records the question it searched,** so it reads on its own.
-- **Settled after the first replay on 2026-12-10 (my calls):**
-  - **The first replay failed rules 1 and 2** (rules 3 and 4 passed at 7/7 and 20/20, with zero failed checks). Five questions were caught as `topic`: three eval questions and two real ones. All five ask about a subject without mentioning policies, in phrasings like "the Company's approach to …" and "who has access to …".
-  - **The floor could not fix it:** one false catch scored 0.95, the same as the real topic question.
-  - **The prompt gained one rule:** a message that doesn't mention policies, policy documents or a policy by name is `none`. `none` also gained "what the company does or recommends about a subject" and two plain-subject examples; every other definition is unchanged. Two broader wordings were tried on the VM and dropped, because each lost a list ask the committed prompt caught ("Any policies relating to data privacy?", then "Are there policies about working from home?").
-  - **The synthetic set gained 15 rule questions that never mention policies,** five of them in the false catches' phrasings on other subjects. The committed prompt caught 2 of the 15, so they test the class; a unit test keeps at least 15 in the set.
-  - **One known shift, outside the replay:** "Do we have a page that lists all the policies?" now resolves to `all`, not `where` (0.90 either way). The `all` reply carries the link too.
+- **Settled after the replays on 2026-12-10:**
+  - **Run 1, the reviewed prompt (`5b671e1a09b6`), failed rules 1 and 2;** rules 3 and 4 passed (7/7, 20/20), with zero failed checks. Five questions were caught as `topic`: three eval questions and two real ones. All five ask about a subject without mentioning policies, in phrasings like "the Company's approach to …" and "who has access to …". The floor could not separate them: one scored 0.95, as the real topic ask did.
+  - **Run 2, a prompt fix (`f88b6ee19495`: a message that mentions no policy is `none`), passed rule 1 but failed rule 2.** It caught "Do we have any rules for user passwords?", and a probe showed it also catching "Is there a policy about working from home?"; the reviewed prompt answers both normally. Two broader wordings tried before it had each lost a list ask. Every wrong catch was a `topic`; `where` and `all` made none in either run.
+  - **The owner shipped `where` and `all` only.** Topic lists are off: `config.POLICY_LIST_TOPICS = False`, a code switch rather than a setting, so turning them on is a change gated by the replay. A `topic` verdict resolves to `none` (the normal answer). The prompt keeps the kind, so topic asks land there and not in `all`, and the span still records the model's kind. The prompt is back to the reviewed `5b671e1a09b6`. `POLICY_LIST_TOPIC_MIN_SCORE` does nothing while they are off, and the startup check names it if set.
+  - **The synthetic set keeps 15 rule questions that never mention policies** (my call), five of them in the false catches' phrasings on other subjects: the class that failed, kept for the change that turns topic lists on. The reviewed prompt caught 2 of the 15; a unit test keeps at least 15 in the set.
 
 ## Left to the builder
 

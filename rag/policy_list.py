@@ -6,10 +6,13 @@ messages, decides whether a message asks for the policy documents themselves
 rather than for what a policy says. The bot then builds the reply in code from
 the collection's titles; the model never writes a list.
 
+Topic lists ship off (config.POLICY_LIST_TOPICS): "which policies cover X?" gets
+the normal answer, and the topic search below runs only once they are turned on.
+
 The check can only take a message away from the normal search when it is
-confident: a fallback, a confidence under POLICY_LIST_CONFIDENCE_FLOOR, or a
-topic with no subject all resolve to NONE (resolve_list), and any failure
-answers normally. It uses rag/router.py's shape -- one plain chat() call, no
+confident: a fallback, a confidence under POLICY_LIST_CONFIDENCE_FLOOR, a topic
+while topic lists are off, or a topic with no subject all resolve to NONE
+(resolve_list), and any failure answers normally. It uses rag/router.py's shape -- one plain chat() call, no
 JSON mode, structured output or tools -- because constrained decoding is one of
 the five conditions of the Ollama crash on the shared host (CLAUDE.md gotchas).
 Unlike the router, it makes one attempt under its own short timeout, as the
@@ -59,8 +62,6 @@ class ListCheck(BaseModel):
 LIST_CHECK_PROMPT = """\
 You read one message sent to a company's internal policy assistant. Decide whether it asks for the policy documents themselves (where they are, or which ones exist) rather than for what a policy says.
 
-A message that does not mention policies, policy documents or a policy by name is "none", whatever its subject.
-
 Kinds:
 - "where": asks where or how to find, open, download or get policy documents: all of them, or one named policy.
   Examples: "Where are the policy documents kept?", "Is there a link to the policy library?", "How do I open the Travel Policy document?"
@@ -68,8 +69,8 @@ Kinds:
   Examples: "What policies does the company have?", "Give me an overview of our policies"
 - "topic": asks which policies (plural) exist on a subject. Put that subject in "topic", in a few words.
   Examples: "Which policies are about remote work?" (topic "remote work"), "List the policies that cover vendors" (topic "vendors")
-- "none": anything else. That includes: what a policy says, requires or allows; how to do something; what the company does or recommends about a subject; a policy title on its own; "which policy covers ...?" about one policy; "do we have a policy on ...?"; how policies are reviewed, approved or enforced; lists of things that are not policies.
-  Examples: "What does the travel policy say about upgrades?", "Can I use my own laptop for client work?", "What is the company's stance on flexible hours?", "Who signs off on overtime?", "Expense Policy", "Which policy covers working abroad?", "Do we have a policy on gifts?", "Who approves policy changes?", "Send me the list of approved vendors"
+- "none": anything else. That includes: what a policy says, requires or allows; how to do something; a policy title on its own; "which policy covers ...?" about one policy; "do we have a policy on ...?"; how policies are reviewed, approved or enforced; lists of things that are not policies.
+  Examples: "What does the travel policy say about upgrades?", "Can I use my own laptop for client work?", "Expense Policy", "Which policy covers working abroad?", "Do we have a policy on gifts?", "Who approves policy changes?", "Send me the list of approved vendors"
 
 When unsure, choose "none".
 
@@ -143,11 +144,13 @@ def check_list(text: str) -> ListCheck:
 
 
 def resolve_list(check: ListCheck, floor: float) -> ListKind:
-    """NONE unless the check is confident: a fallback, a confidence under `floor`,
-    or a TOPIC with a blank subject all resolve to NONE (the normal answer)."""
+    """NONE unless the check is confident and its kind is served: a fallback, a
+    confidence under `floor`, a TOPIC while topic lists are off (they ship off:
+    config.POLICY_LIST_TOPICS), or a TOPIC with a blank subject all resolve to NONE
+    (the normal answer)."""
     if check.fallback or check.confidence < floor:
         return ListKind.NONE
-    if check.kind == ListKind.TOPIC and not check.topic.strip():
+    if check.kind == ListKind.TOPIC and (not settings.policy_list_topics or not check.topic.strip()):
         return ListKind.NONE
     return check.kind
 

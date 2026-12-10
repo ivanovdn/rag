@@ -457,10 +457,12 @@ router. Its gate is `scripts/replay_list_check.py`, which runs the branch's chec
 - the 92 eval questions;
 - its own synthetic phrasings.
 
-It prints what each catch would get; topic catches run the real search and show each listed
-policy's rerank score. Under each source it also lists:
+It prints what each catch would get. Topic lists ship off (`config.POLICY_LIST_TOPICS`), so a
+topic verdict shows as a near miss and rule 4 counts only `where` and `all` asks; once they are
+on, topic catches run the real search and show each listed policy's rerank score. Under each
+source it also lists:
 - **near misses:** messages the model gave a list kind that still get the normal answer, marked
-  "under the floor" (a floor problem, not a prompt problem) or "blank topic";
+  "under the floor" (a floor problem, not a prompt problem), "topic lists off" or "blank topic";
 - **failed checks:** no verdict at all (a timeout or unparseable output, after one retry).
   Rules 1–4 count only when the line `failed checks in all: 0` appears; otherwise run step 2
   again. If the same message fails again, its error decides: a timeout points at the host (run
@@ -469,8 +471,8 @@ policy's rerank score. Under each source it also lists:
 It reads the whole classification history (`--limit N` caps it and says so). It's read-only and
 never writes the messages anywhere. The pass rules
 are in the design doc (`docs/superpowers/specs/2026-12-09-policy-list-design.md`, "Shipping"):
-rules 1–4 gate the merge (step 2), and rule 5 gates switching on (step 4), where
-`POLICY_LIST_TOPIC_MIN_SCORE` is tuned from the printed scores.
+rules 1–4 gate the merge (step 2), and once topic lists are on, rule 5 gates switching on
+(step 4), where `POLICY_LIST_TOPIC_MIN_SCORE` is tuned from the printed scores.
 
 ```bash
 cd ~/rag

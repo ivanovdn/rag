@@ -10,6 +10,13 @@ from pydantic_settings import BaseSettings
 
 logger = logging.getLogger(__name__)
 
+# "Which policies cover X?" lists ship off (owner, 2026-12-10). The merge replay caught
+# ordinary subject questions as topic asks, and no prompt wording fixed that without
+# moving another boundary. A topic catch gets the normal answer; the prompt keeps the
+# kind so those asks land there, not in "all". A code switch, not a setting: turning it
+# on is its own change, gated by scripts/replay_list_check.py (policy-list design doc).
+POLICY_LIST_TOPICS = False
+
 
 class Settings(BaseSettings):
     # Build identity. Set by the image (Dockerfile ARG/ENV GIT_COMMIT, passed in
@@ -249,6 +256,12 @@ class Settings(BaseSettings):
         """
         return self.router_enabled and self.policy_list_mode != "off"
 
+    @property
+    def policy_list_topics(self) -> bool:
+        """Whether a topic catch gets a topic list: POLICY_LIST_TOPICS above, read
+        on every call so a test can turn it on."""
+        return POLICY_LIST_TOPICS
+
     # Chunking
     chunk_min_tokens: int = 50
     chunk_max_tokens: int = 400
@@ -465,10 +478,11 @@ _INERT_WHEN: tuple[tuple[str, Callable[["Settings"], bool], str], ...] = (
     ),
     (
         "POLICY_LIST_TOPIC_MIN_SCORE",
-        lambda s: not s.policy_list_runs or not s.reranker_enabled,
-        "it is the lowest rerank score a topic list keeps, and either the list "
-        "check does not run (POLICY_LIST_MODE is off, or ROUTER_ENABLED is off) "
-        "or RERANKER_ENABLED is off, so there are no scores.",
+        lambda s: not s.policy_list_topics or not s.policy_list_runs or not s.reranker_enabled,
+        "it is the lowest rerank score a topic list keeps, and topic lists are "
+        "off (they ship off: config.POLICY_LIST_TOPICS), the list check does not "
+        "run (POLICY_LIST_MODE is off, or ROUTER_ENABLED is off), or "
+        "RERANKER_ENABLED is off, so there are no scores.",
     ),
 )
 

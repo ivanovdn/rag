@@ -3,6 +3,8 @@ import logging
 import httpx
 import pytest
 
+import config
+
 from rag.policy_list import (
     LIST_CHECK_PROMPT,
     LIST_CHECK_TIMEOUT_S,
@@ -48,12 +50,23 @@ def test_a_fallback_is_none_whatever_its_confidence():
     assert resolve_list(ListCheck(kind=ListKind.ALL, confidence=0.99, fallback=True), 0.8) == ListKind.NONE
 
 
-def test_a_topic_without_a_subject_is_none():
+def test_a_topic_without_a_subject_is_none(monkeypatch):
+    monkeypatch.setattr(config, "POLICY_LIST_TOPICS", True)  # off already makes every topic none
     assert resolve_list(ListCheck(kind=ListKind.TOPIC, topic="  ", confidence=0.95), 0.8) == ListKind.NONE
 
 
 def test_at_or_above_the_floor_the_kind_passes_through():
     assert resolve_list(ListCheck(kind=ListKind.WHERE, confidence=0.8), 0.8) == ListKind.WHERE
+    assert resolve_list(ListCheck(kind=ListKind.ALL, confidence=0.9), 0.8) == ListKind.ALL
+
+
+def test_a_confident_topic_is_none_while_topic_lists_are_off():
+    """They ship off (config.POLICY_LIST_TOPICS): a topic verdict gets the normal answer."""
+    assert resolve_list(ListCheck(kind=ListKind.TOPIC, topic="backups", confidence=0.95), 0.8) == ListKind.NONE
+
+
+def test_with_topic_lists_on_a_topic_with_a_subject_passes_through(monkeypatch):
+    monkeypatch.setattr(config, "POLICY_LIST_TOPICS", True)
     assert resolve_list(ListCheck(kind=ListKind.TOPIC, topic="backups", confidence=0.9), 0.8) == ListKind.TOPIC
 
 
