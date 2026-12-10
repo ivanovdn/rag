@@ -458,7 +458,9 @@ router. Its gate is `scripts/replay_list_check.py`, which runs the branch's chec
 - its own synthetic phrasings.
 
 It prints what each catch would get; topic catches run the real search and show each listed
-policy's rerank score. It's read-only and never writes the messages anywhere. The pass rules
+policy's rerank score. Under each source, "below the floor" lists the near misses: messages the
+model gave a list kind that the confidence floor turned into a normal answer. A list ask there is
+a floor problem, not a prompt problem. It's read-only and never writes the messages anywhere. The pass rules
 are in the design doc (`docs/superpowers/specs/2026-12-09-policy-list-design.md`, "Shipping"):
 rules 1–4 gate the merge (step 2), and rule 5 gates switching on (step 4), where
 `POLICY_LIST_TOPIC_MIN_SCORE` is tuned from the printed scores.

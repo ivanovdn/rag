@@ -143,10 +143,10 @@ list check (new; only when POLICY_LIST_MODE is watch or on)
 ### The list check
 
 - **A new module, the same shape as `rag/router.py`.**
-  - One temperature-0 call through `get_llm(settings.router_llm_model or None)` and `retry_transient`.
+  - One temperature-0 call through `get_llm(settings.router_llm_model or None)`: a single attempt under its own 20-second timeout, not `retry_transient` (settled after the final review, below).
   - It returns `{"kind": "none|where|all|topic", "topic": "<subject or empty>", "confidence": 0..1}`.
   - The output is parsed with the router's tolerant extractor (`rag.response._extract_json`).
-- **It never raises.** Any failure or unparseable output gives `none`, marked as a fallback.
+- **It never raises.** Any failure or unparseable output gives `none`, marked as a fallback. A confidence outside 0..1, or a boolean, counts as unparseable.
 - **It resolves to `none` when:**
   - the result is a fallback;
   - confidence is below `POLICY_LIST_CONFIDENCE_FLOOR`;
@@ -169,7 +169,7 @@ list check (new; only when POLICY_LIST_MODE is watch or on)
 ### Building the replies (code only; the model never writes a list)
 
 **`all`:**
-- **Titles:** the titles come from `rag.vector_store.policy_titles()`, which already exists and is cached per process.
+- **Titles:** the titles are read from the collection on every overview (`rag.vector_store.read_policy_titles()`), never from the per-process cache `policy_titles()` keeps for the rewrite: nothing restarts the bot after an ingest.
 - **Catalog:** a checked-in catalog maps each topic group to its policies' file names, which are the `.docx` stems such as `Access Management Policy [Internal]`.
 - **Matching:** catalog entries match stored titles case-insensitively, because ingest title-cases file names: `(AI)` is stored as `(Ai)`.
 - **Display name:** the catalog's file name minus a trailing ` [Internal]` or ` [Public]` tag.
@@ -237,11 +237,13 @@ list check (new; only when POLICY_LIST_MODE is watch or on)
 ### Phoenix
 
 - **A `list_check` span records:**
-  - kind, confidence and fallback;
+  - kind, confidence and fallback, and the model's own kind beside the resolved one;
   - topic and mode;
+  - the message, in full, as the router's span does;
   - the policy names listed or that would be listed;
   - whether the reply was served;
   - the error, when building failed.
+- **The topic search runs inside a `topic_policies` span,** so its embed/search/rerank spans are told apart from the answer's.
 - **Root metadata** gains `list_kind` and `list_confidence` whenever the check ran.
 - **A served list reply** has outcome `policy_list`, status OK, and metadata `policies_listed`. It is not a failed outcome.
 
@@ -307,6 +309,12 @@ list check (new; only when POLICY_LIST_MODE is watch or on)
   - **Topic lists are the most related policies, not a complete list.** That's why the header reads "most related". The measured breadth (above) means no grouped search is needed. A complete list would need a second search path that returns one best chunk per document, which could be a later change if wanted.
   - **Topic lists get their own floor,** `POLICY_LIST_TOPIC_MIN_SCORE`, so tuning them never moves normal answers.
   - **Topic-list quality gates the switch to `on`** (rule 5), not the merge.
+- **Settled after the final review on 2026-12-10 (the owner: "everything should be perfect"; my calls):**
+  - **The list check makes one attempt under a 20-second timeout** (`LIST_CHECK_TIMEOUT_S`), as the query rewrite does. It runs on every in_scope message on the one worker; with the main timeout (300s remote) and `retry_transient`, a hung host could hold a question about 20 minutes in the check alone. A failed check costs only the list reply.
+  - **A confidence outside 0..1 is unparseable.** The floor is the only guard against anti-goal 1, and a percentage, `NaN` or `Infinity` passed it.
+  - **The overview reads the titles fresh** (anti-goal 2), as above.
+  - **The trace:** the `list_check` span keeps the message and the model's own kind; the topic search is labelled; the recorded output text keeps a link's address.
+  - **The replay** prints the near misses (a list kind the floor turned into `none`) for every source, names the model's kind on every synthetic miss, and says when `--limit` cut the history.
 
 ## Left to the builder
 
