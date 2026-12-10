@@ -152,8 +152,11 @@ def record_list_check(
     """Emit a Phoenix span for the policy-list check (spec 2026-12-09).
 
     kind: the resolved ListKind value acted on ("none" | "where" | "all" | "topic").
-    model_kind: the kind the model gave. It differs from `kind` when the floor or a
-                blank topic turned it into none -- a floor problem, not a prompt one.
+    model_kind: the kind the model gave. It differs from `kind` when a confidence under
+                the floor, a topic while topic lists are off (they ship off:
+                config.POLICY_LIST_TOPICS), or a blank topic turned it into none. Under
+                the floor is a floor problem; a topic verdict on an ordinary question is
+                a prompt problem, the one that kept topic lists off.
     fallback: True when the safe default (NONE) overrode the model, or the check failed.
     policies: the names the reply listed -- or, in watch mode, would have listed.
     outcome: the reply's outcome, "" when nothing would be sent; served says whether

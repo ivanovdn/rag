@@ -484,6 +484,15 @@ _INERT_WHEN: tuple[tuple[str, Callable[["Settings"], bool], str], ...] = (
         "run (POLICY_LIST_MODE is off, or ROUTER_ENABLED is off), or "
         "RERANKER_ENABLED is off, so there are no scores.",
     ),
+    (
+        # Not a setting: listed because this is the one check the container can hear,
+        # so an .env line trying to turn topic lists on is named rather than ignored.
+        "POLICY_LIST_TOPICS",
+        lambda s: True,
+        "it is a code constant in config.py, not a setting, so .env cannot turn "
+        "topic lists on. They ship off; turning them on is a code change, gated "
+        "by scripts/replay_list_check.py.",
+    ),
 )
 
 

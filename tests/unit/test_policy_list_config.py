@@ -71,6 +71,16 @@ def test_the_topic_floor_is_named_while_topic_lists_are_off():
     assert any("POLICY_LIST_TOPIC_MIN_SCORE" in r and "topic lists" in r for r in reported), reported
 
 
+@pytest.mark.parametrize("source", ["file", "environ"])
+def test_an_env_line_turning_topic_lists_on_is_named_as_doing_nothing(source):
+    """POLICY_LIST_TOPICS is a code constant, not a setting, so .env cannot turn topic lists
+    on -- and in the container only the inert check can say so (unknown_env_keys cannot)."""
+    cfg = Settings(_env_file=None, policy_list_mode="on", reranker_enabled=True)
+    text, environ = ("POLICY_LIST_TOPICS=true\n", {}) if source == "file" else ("", {"POLICY_LIST_TOPICS": "true"})
+    reported = inert_env_keys(cfg, env_text=text, environ=environ)
+    assert any(r.startswith("POLICY_LIST_TOPICS is set") for r in reported), reported
+
+
 def test_unit_tests_run_with_the_list_check_off():
     """A developer .env with POLICY_LIST_MODE=on must not send unit tests to the LLM."""
     assert config.settings.policy_list_mode == "off"

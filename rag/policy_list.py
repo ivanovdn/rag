@@ -12,9 +12,10 @@ the normal answer, and the topic search below runs only once they are turned on.
 The check can only take a message away from the normal search when it is
 confident: a fallback, a confidence under POLICY_LIST_CONFIDENCE_FLOOR, a topic
 while topic lists are off, or a topic with no subject all resolve to NONE
-(resolve_list), and any failure answers normally. It uses rag/router.py's shape -- one plain chat() call, no
-JSON mode, structured output or tools -- because constrained decoding is one of
-the five conditions of the Ollama crash on the shared host (CLAUDE.md gotchas).
+(resolve_list), and any failure answers normally. It uses rag/router.py's
+shape -- one plain chat() call, no JSON mode, structured output or tools --
+because constrained decoding is one of the five conditions of the Ollama crash
+on the shared host (CLAUDE.md gotchas).
 Unlike the router, it makes one attempt under its own short timeout, as the
 query rewrite does: it runs on every in_scope message, and its failure costs
 nothing but the list reply.

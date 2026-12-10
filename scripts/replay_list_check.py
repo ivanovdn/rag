@@ -104,7 +104,7 @@ SYNTHETIC_RULE_QUESTIONS: tuple[str, ...] = (
     "What kinds of checks are done before someone joins the company?",
     "What is the company's approach to open-source software?",
     "Who can see the activity logs from my work laptop?",
-    "Which details about a client project can I post on LinkedIn?",
+    "Which details about a new laptop go into the asset register?",
     "Which countries are we not allowed to do business with?",
     "What should I do with paper notes when I leave my desk?",
     "What are the rules for bringing a visitor into the office?",
@@ -127,7 +127,7 @@ class Verdict(NamedTuple):
     kind: str          # resolved: what the bot would act on
     confidence: float
     topic: str
-    model_kind: str    # what the model said; differs when the floor or a blank topic overrode it
+    model_kind: str    # what the model said; differs when the floor, topic lists being off or a blank topic overrode it
     error: str = ""    # the check failed (timeout, unparseable output): no verdict at all
 
 
@@ -241,7 +241,8 @@ def find_catches(messages: Iterable[str], check: Check) -> list[tuple[str, str, 
 
 def find_near_misses(messages: Iterable[str], check: Check) -> list[tuple[str, str, float, str]]:
     """(message, the model's kind, confidence, topic) for each distinct message the model
-    gave a list kind that resolved to none: under the floor, or a topic with no subject.
+    gave a list kind that resolved to none: under the floor, topic lists off, or a topic
+    with no subject.
 
     A list ask here is no prompt problem; a rule question here is how close rules 1 and
     2 came to failing. A failed check is never a near miss: see find_failed.

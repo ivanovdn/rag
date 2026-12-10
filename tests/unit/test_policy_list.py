@@ -4,7 +4,6 @@ import httpx
 import pytest
 
 import config
-
 from rag.policy_list import (
     LIST_CHECK_PROMPT,
     LIST_CHECK_TIMEOUT_S,

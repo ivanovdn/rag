@@ -265,8 +265,8 @@ list check (new; only when POLICY_LIST_MODE is watch or on)
      - committed synthetic phrasings: about 20 list asks across the three kinds, and 25 rule questions: 10 that mention policies, and 15 about a subject that never mention them (added after the first replay).
    - **Output:**
      - for each source, every catch with its kind, confidence and topic;
-     - for every `topic` catch, real or synthetic, the policies its reply would list, each with its best rerank score (the topic search runs for real, so this previews actual replies);
-     - for each source, the near misses (a list kind the model gave that resolved to `none`), each marked "under the floor" or "blank topic";
+     - while topic lists are on, for every `topic` catch, real or synthetic, the policies its reply would list, each with its best rerank score (the topic search runs for real, so this previews actual replies);
+     - for each source, the near misses (a list kind the model gave that resolved to `none`), each marked "under the floor", "topic lists off" or "blank topic";
      - for each source, the failed checks (a timeout or unparseable output, after one retry), each with its reason;
      - the `all` overview built from the live collection;
      - counts, ending with "failed checks in all".

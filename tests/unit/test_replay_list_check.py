@@ -56,11 +56,11 @@ def test_the_synthetic_rule_questions_include_ones_that_never_mention_policies()
     """The first replay's five false catches were all questions about a subject that never said
     "policy". Rule 4 must keep that class, or it passes a prompt that fails rules 1 and 2."""
     plain = [q for q in SYNTHETIC_RULE_QUESTIONS if "polic" not in q.casefold() and "document" not in q.casefold()]
-    assert len(plain) >= 15, plain
+    assert len(plain) >= 16, plain  # the 15 added after that replay, and one older question
 
 
 def test_find_near_misses_lists_what_the_model_called_a_list_but_resolved_to_none():
-    """Under the floor, or a topic with no subject -- never a failed check. A list ask here
+    """Under the floor, topic lists off, or a topic with no subject -- never a failed check. A list ask here
     is no prompt problem; a rule question here is how close rules 1 and 2 came to failing."""
     verdicts = {"a": Verdict("none", 0.7, "", "all"), "b": Verdict("none", 0.95, "", "none"),
                 "c": Verdict("all", 0.9, "", "all"), "d": Verdict("none", 0.0, "", "none", "TimeoutError: x")}
@@ -142,6 +142,7 @@ VERDICTS = {  # what the model says; every other message gets a confident none
     "which policies cover penguins": ListCheck(kind=ListKind.TOPIC, topic="penguins", confidence=0.9),
     "policies?": ListCheck(kind=ListKind.ALL, confidence=0.7),                      # under the floor
     "policy subjects": ListCheck(kind=ListKind.TOPIC, topic=" ", confidence=0.95),  # blank topic
+    "is vpn required": ListCheck(kind=ListKind.TOPIC, topic="vpn", confidence=0.7),  # a topic under the floor
     SYNTHETIC_RULE_QUESTIONS[0]: ListCheck(kind=ListKind.ALL, confidence=0.9),      # a caught rule question
     SYNTHETIC_TOPIC_ASK: ListCheck(kind=ListKind.TOPIC, topic="security", confidence=0.9),
 }
@@ -214,7 +215,10 @@ def test_with_topic_lists_off_a_topic_verdict_is_a_near_miss_and_nothing_is_sear
     real = _section(out, "real in_scope messages")
     assert real.startswith("real in_scope messages: 7 unique, 1 caught")
     assert "'which policies cover backups'  (topic lists off)" in real
-    assert "'policies?'  (under the floor)" in real  # the floor is still named first
+    assert "'policies?'  (under the floor)" in real
+    assert "'is vpn required'  (under the floor)" in real  # a topic under the floor: the floor is named first
+    assert "'policy subjects'  (topic lists off)" in real  # a blank topic while off: the switch is named
+    assert "topic floor" not in out.splitlines()[0]
     assert "synthetic topic previews" not in out and "- Backup Policy" not in out
 
 
@@ -223,6 +227,7 @@ def test_with_topic_lists_off_rule_4_counts_the_served_kinds_and_rule_5_waits(mo
     synthetic = _section(out, "synthetic")
     served = sum(1 for _, kind in SYNTHETIC_LIST_ASKS if kind != "topic")
     assert f"synthetic list asks caught with the right kind: 0/{served}" in synthetic
+    assert "topic asks are not counted while topic lists are off" in synthetic
     assert f"{SYNTHETIC_TOPIC_ASK!r}  (topic lists off)" in synthetic
     assert "rule 5: topic lists are off" in out and "rule 5 (before on)" not in out
 
