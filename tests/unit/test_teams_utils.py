@@ -1,3 +1,6 @@
+import time
+
+from channels.teams.renderer import render_escalation, render_policy_location
 from channels.teams.utils import html_to_text, safe_get_nested, strip_html
 
 
@@ -57,6 +60,21 @@ def test_html_to_text_keeps_a_bare_less_than_sign():
 
 def test_html_to_text_keeps_a_links_address_beside_its_text():
     """The Phoenix output column is the record of what a user was sent; for a
-    policy-list reply the link's address is the point of the reply."""
-    html = '<p>All company policies are published on the <a href="https://example.test/p?a=1&amp;b=2">policies page</a>.</p>'
-    assert html_to_text(html) == "All company policies are published on the policies page (https://example.test/p?a=1&b=2)."
+    policy-list reply the link's address is the point of the reply. Built by the
+    renderer itself, so the two cannot drift apart."""
+    html = render_policy_location("https://example.test/p?a=1&b=2")
+    assert html_to_text(html).splitlines() == [
+        "📚 Company policies",
+        "All company policies are published on the policies page (https://example.test/p?a=1&b=2).",
+        "Ask me a specific question and I'll quote the exact clause.",
+    ]
+
+
+def test_html_to_text_stays_fast_on_an_echoed_message_full_of_unclosed_links():
+    """render_escalation echoes the user's question unescaped, so user text reaches
+    html_to_text -- on the one worker, after the reply is sent. A link pattern that
+    backtracks across that text stalled every queued question (12 KB: 1.3s, 44 KB: 70s)."""
+    html = render_escalation('<a href="x" ' * 1000)
+    started = time.perf_counter()
+    html_to_text(html)
+    assert time.perf_counter() - started < 0.25

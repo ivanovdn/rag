@@ -27,8 +27,11 @@ def strip_html(text: str) -> str:
     return clean
 
 
-# A link the renderer wrote: <a href="...">text</a>, the address attribute-escaped.
-_LINK = re.compile(r'<a\b[^>]*?\bhref\s*=\s*"([^"]*)"[^>]*>(.*?)</a\s*>', re.IGNORECASE | re.DOTALL)
+# The one link shape the renderer writes (renderer._link_html): <a href="...">text</a>,
+# the address attribute-escaped. Every class stops at < and >, so no attempt runs
+# past the next tag: linear on any input, including the user text render_escalation
+# echoes unescaped -- a pattern that backtracked across it stalled the one worker.
+_LINK = re.compile(r'<a href="([^"<>]*)">([^<>]*)</a>')
 
 
 def html_to_text(text: str) -> str:
