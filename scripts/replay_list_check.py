@@ -9,13 +9,17 @@ because eval never runs the router. This is its measurement. It reads:
   - SYNTHETIC_LIST_ASKS and SYNTHETIC_RULE_QUESTIONS below.
 For every catch it prints the kind, confidence and topic, and for a `topic` catch the
 policies its reply would list, each with its best rerank score -- the topic search
-runs for real, so this previews actual replies. Then the "all" overview, from the
-live collection.
+runs for real, so this previews actual replies. Under each source it lists the near
+misses (a list kind the model gave that resolved to none: under the floor, or a topic
+with no subject) and the failed checks (no verdict: a timeout or unparseable output,
+after one retry). Then the "all" overview, from the live collection.
 
 The pass rules are in docs/superpowers/specs/2026-12-09-policy-list-design.md,
 "Shipping": rules 1-4 gate the merge (step 2); rule 5 gates switching on (step 4),
 where POLICY_LIST_TOPIC_MIN_SCORE is tuned from the printed scores. The script
 applies none of them -- it always exits 0, and the rule is applied by reading.
+Rules 1-4 count only when "failed checks in all" is 0: a failed check is no verdict,
+and counting it as none would pass rules 1 and 2 without judging the message.
 
 Read-only. It deliberately does NOT call init_observability() -- the documented
 exception to CLAUDE.md's "init_observability() first" rule, as in replay_router:
@@ -44,6 +48,7 @@ import urllib.parse
 import urllib.request
 from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
+from typing import NamedTuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -92,8 +97,20 @@ SYNTHETIC_RULE_QUESTIONS: tuple[str, ...] = (
     "Give me a list of the steps to report a data breach",
 )
 
-# message -> (resolved kind, confidence, topic, the model's own kind)
-Check = Callable[[str], tuple[str, float, str, str]]
+_PAGE_SIZE = 500  # classification spans per Phoenix request
+
+
+class Verdict(NamedTuple):
+    """One message's list check, as the replay records it."""
+
+    kind: str          # resolved: what the bot would act on
+    confidence: float
+    topic: str
+    model_kind: str    # what the model said; differs when the floor or a blank topic overrode it
+    error: str = ""    # the check failed (timeout, unparseable output): no verdict at all
+
+
+Check = Callable[[str], Verdict]
 
 
 def _graphql(phoenix_url: str, query: str) -> dict:
@@ -109,31 +126,42 @@ def _graphql(phoenix_url: str, query: str) -> dict:
     return body["data"]
 
 
-def fetch_classifications(phoenix_url: str, project_name: str, limit: int = 1000) -> list[dict]:
-    """Newest-first [{start_time, message, category}] from the project's classification spans."""
+def fetch_classifications(phoenix_url: str, project_name: str, limit: int | None = None) -> tuple[list[dict], bool]:
+    """Newest-first [{start_time, message, category}] from the project's classification
+    spans, page by page until none are left -- or until `limit` spans, and then the bool
+    says older ones remain unread (Phoenix's own hasNextPage, so it is exact).
+    """
     projects = _graphql(phoenix_url, "{ projects { edges { node { id name } } } }")
     ids = [e["node"]["id"] for e in projects["projects"]["edges"] if e["node"]["name"] == project_name]
     if not ids:
         raise RuntimeError(f"no Phoenix project named {project_name!r}")
-    query = (
-        '{ node(id: "%s") { ... on Project { spans(first: %d, sort: {col: startTime, dir: desc}, '
-        "filterCondition: \"name == 'classification'\") { edges { node { startTime attributes } } } } } }"
-        % (ids[0], limit)
-    )
-    edges = _graphql(phoenix_url, query)["node"]["spans"]["edges"]
-    rows = []
-    for edge in edges:
-        attributes = edge["node"]["attributes"]
-        if isinstance(attributes, str):
-            attributes = json.loads(attributes)
-        rows.append(
-            {
-                "start_time": edge["node"]["startTime"],
-                "message": attributes.get("router_message") or "",
-                "category": attributes.get("router_category") or "",
-            }
+    rows: list[dict] = []
+    after = None
+    while True:
+        first = _PAGE_SIZE if limit is None else min(_PAGE_SIZE, limit - len(rows))
+        after_arg = f", after: {json.dumps(after)}" if after else ""
+        query = (
+            "{ node(id: %s) { ... on Project { spans(first: %d%s, sort: {col: startTime, dir: desc}, "
+            "filterCondition: \"name == 'classification'\") { pageInfo { hasNextPage endCursor } "
+            "edges { node { startTime attributes } } } } } }" % (json.dumps(ids[0]), first, after_arg)
         )
-    return rows
+        page = _graphql(phoenix_url, query)["node"]["spans"]
+        rows.extend(_classification_row(edge["node"]) for edge in page["edges"])
+        more = page["pageInfo"]["hasNextPage"]
+        if not more or not page["edges"] or (limit is not None and len(rows) >= limit):
+            return rows, more
+        after = page["pageInfo"]["endCursor"]
+
+
+def _classification_row(node: dict) -> dict:
+    attributes = node["attributes"]
+    if isinstance(attributes, str):
+        attributes = json.loads(attributes)
+    return {
+        "start_time": node["startTime"],
+        "message": attributes.get("router_message") or "",
+        "category": attributes.get("router_category") or "",
+    }
 
 
 def _get_json(url: str) -> dict:
@@ -184,25 +212,35 @@ def find_catches(messages: Iterable[str], check: Check) -> list[tuple[str, str, 
     """
     catches = []
     for message in _distinct(messages):
-        kind, confidence, topic, _ = check(message)
-        if kind != "none":
-            catches.append((message, kind, confidence, topic))
+        verdict = check(message)
+        if verdict.kind != "none":
+            catches.append((message, verdict.kind, verdict.confidence, verdict.topic))
     return catches
 
 
-def find_below_floor(messages: Iterable[str], check: Check) -> list[tuple[str, str, float, str]]:
+def find_near_misses(messages: Iterable[str], check: Check) -> list[tuple[str, str, float, str]]:
     """(message, the model's kind, confidence, topic) for each distinct message the model
     gave a list kind that resolved to none: under the floor, or a topic with no subject.
 
-    The near misses. A list ask here is a floor problem, not a prompt problem; a rule
-    question here is how close rules 1 and 2 came to failing.
+    A list ask here is no prompt problem; a rule question here is how close rules 1 and
+    2 came to failing. A failed check is never a near miss: see find_failed.
     """
-    below = []
+    near = []
     for message in _distinct(messages):
-        kind, confidence, topic, model_kind = check(message)
-        if kind == "none" and model_kind != "none":
-            below.append((message, model_kind, confidence, topic))
-    return below
+        verdict = check(message)
+        if verdict.kind == "none" and verdict.model_kind != "none":
+            near.append((message, verdict.model_kind, verdict.confidence, verdict.topic))
+    return near
+
+
+def find_failed(messages: Iterable[str], check: Check) -> list[tuple[str, str]]:
+    """(message, why) for each distinct message whose check failed -- no verdict at all."""
+    failed = []
+    for message in _distinct(messages):
+        error = check(message).error
+        if error:
+            failed.append((message, error))
+    return failed
 
 
 def synthetic_report(
@@ -211,11 +249,11 @@ def synthetic_report(
     """(asks caught with the right kind, asks, asks missed or mis-kinded, rule questions caught)."""
     right, missed = 0, []
     for message, expected in asks:
-        if check(message)[0] == expected:
+        if check(message).kind == expected:
             right += 1
         else:
             missed.append(message)
-    caught = [message for message in rules if check(message)[0] != "none"]
+    caught = [message for message in rules if check(message).kind != "none"]
     return right, len(asks), missed, caught
 
 
@@ -223,11 +261,17 @@ def _catch_line(message: str, kind: str, confidence: float, topic: str) -> str:
     return f"{kind:<5} {confidence:.2f}  {topic!r:<28} {message[:90]!r}"
 
 
-def _print_below_floor(messages: Iterable[str], check: Check) -> None:
-    below = find_below_floor(messages, check)
-    print(f"below the floor (the model's kind, resolved to none): {len(below)}")
-    for message, model_kind, confidence, topic in below:
-        print(f"  {_catch_line(message, model_kind, confidence, topic)}")
+def _print_unjudged(messages: Sequence[str], check: Check, floor: float) -> None:
+    """The near misses, each with why it resolved to none, then the failed checks."""
+    near = find_near_misses(messages, check)
+    print(f"near misses (the model said a list kind; resolved to none): {len(near)}")
+    for message, model_kind, confidence, topic in near:
+        why = "under the floor" if confidence < floor else "blank topic"
+        print(f"  {_catch_line(message, model_kind, confidence, topic)}  ({why})")
+    failed = find_failed(messages, check)
+    print(f"failed checks (no verdict, after one retry): {len(failed)} (rule: 0)")
+    for message, error in failed:
+        print(f"  {message[:90]!r}: {error}")
 
 
 def _print_topic_preview(message: str) -> None:
@@ -243,14 +287,17 @@ def _print_topic_preview(message: str) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--phoenix-url", default="http://phoenix:6006")
-    parser.add_argument("--limit", type=int, default=1000)
+    parser.add_argument("--limit", type=int, default=None,
+                        help="read at most this many classification spans (default: all)")
     parser.add_argument("--floor", type=float, default=settings.policy_list_confidence_floor)
     parser.add_argument("--datasets", default="chatbot-test-v2,e2e-test-v1,role-mismatch-v2")
     args = parser.parse_args()
+    if args.limit is not None and args.limit < 1:
+        parser.error("--limit must be at least 1")
 
     # Every input first, so a missing project or dataset fails in seconds, before
     # any LLM call on the shared host.
-    rows = fetch_classifications(args.phoenix_url, settings.phoenix_project_name, args.limit)
+    rows, older_unread = fetch_classifications(args.phoenix_url, settings.phoenix_project_name, args.limit)
     real = in_scope_messages(rows)
     datasets = [
         (name, fetch_dataset_questions(args.phoenix_url, name))
@@ -258,13 +305,17 @@ def main() -> None:
         if name
     ]
 
-    # One LLM call per distinct message across every source.
-    results: dict[str, tuple[str, float, str, str]] = {}
+    # One check per distinct message across every source; a failed one is tried once
+    # more -- the replay has no worker to protect, and a failure is no verdict.
+    results: dict[str, Verdict] = {}
 
-    def check(message: str) -> tuple[str, float, str, str]:
+    def check(message: str) -> Verdict:
         if message not in results:
             raw = check_list(message)
-            results[message] = (resolve_list(raw, args.floor).value, raw.confidence, raw.topic, raw.kind.value)
+            if raw.fallback:
+                raw = check_list(message)
+            results[message] = Verdict(resolve_list(raw, args.floor).value, raw.confidence, raw.topic,
+                                       raw.kind.value, raw.error)
         return results[message]
 
     print(f"list-check floor: {args.floor}  topic floor (POLICY_LIST_TOPIC_MIN_SCORE): "
@@ -273,16 +324,16 @@ def main() -> None:
     # 1. Real messages (rules 2 and 3).
     catches = find_catches(real, check)
     print(f"\n== real in_scope messages: {len(real)} unique, {len(catches)} caught")
-    if len(rows) >= args.limit:
+    if older_unread:
         # Spans come newest first, so the cut is silent otherwise: rules 2 and 3
         # would be judged on a sample that looks complete.
-        print(f"note: read only the newest {args.limit} classification spans; older messages "
-              f"were not checked -- raise --limit")
+        print(f"note: --limit {args.limit} stopped the read; older classification spans were not read "
+              f"-- raise or drop --limit")
     for message, kind, confidence, topic in catches:
         print(_catch_line(message, kind, confidence, topic))
         if kind == "topic":
             _print_topic_preview(message)
-    _print_below_floor(real, check)
+    _print_unjudged(real, check, args.floor)
 
     # 2. Eval datasets (rule 1).
     for name, questions in datasets:
@@ -291,7 +342,7 @@ def main() -> None:
         for message, kind, confidence, topic in caught:
             print(_catch_line(message, kind, confidence, topic))
         print(f"eval catches: {len(caught)} (rule: 0)")
-        _print_below_floor(questions, check)
+        _print_unjudged(questions, check, args.floor)
 
     # 3. Synthetic phrasings (rule 4), then the topic previews (rule 5).
     right, total, missed, rules_caught = synthetic_report(SYNTHETIC_LIST_ASKS, SYNTHETIC_RULE_QUESTIONS, check)
@@ -299,19 +350,20 @@ def main() -> None:
     print("\n== synthetic")
     print(f"synthetic list asks caught with the right kind: {right}/{total} (rule: >= 80%)")
     for message in missed:
-        kind, confidence, topic, model_kind = check(message)
-        print(f"  missed (expected {expected[message]}, model said {model_kind}): "
-              f"{_catch_line(message, kind, confidence, topic)}")
+        v = check(message)
+        said = f"check failed: {v.error}" if v.error else f"model said {v.model_kind}"
+        print(f"  missed (expected {expected[message]}, {said}): "
+              f"{_catch_line(message, v.kind, v.confidence, v.topic)}")
     print(f"synthetic rule questions caught: {len(rules_caught)} (rule: 0)")
     for message in rules_caught:
-        kind, confidence, topic, _ = check(message)
-        print(f"  caught: {_catch_line(message, kind, confidence, topic)}")
-    _print_below_floor(SYNTHETIC_RULE_QUESTIONS, check)
+        v = check(message)
+        print(f"  caught: {_catch_line(message, v.kind, v.confidence, v.topic)}")
+    _print_unjudged([m for m, _ in SYNTHETIC_LIST_ASKS] + list(SYNTHETIC_RULE_QUESTIONS), check, args.floor)
     print("synthetic topic previews:")
     for message, _ in SYNTHETIC_LIST_ASKS:
-        kind, confidence, topic, _ = check(message)
-        if kind == "topic":
-            print(_catch_line(message, kind, confidence, topic))
+        v = check(message)
+        if v.kind == "topic":
+            print(_catch_line(message, v.kind, v.confidence, v.topic))
             _print_topic_preview(message)
 
     # 4. The "all" overview, from the live collection.
@@ -320,7 +372,9 @@ def main() -> None:
     for group, names in groups:
         print(f"{group} ({len(names)}): {', '.join(names)}")
 
-    print("\nrule 5 (before on): every policy listed under a topic catch is related to its subject; "
+    failed_total = sum(1 for verdict in results.values() if verdict.error)
+    print(f"\nfailed checks in all: {failed_total} (rules 1-4 count only at 0: rerun until then)")
+    print("rule 5 (before on): every policy listed under a topic catch is related to its subject; "
           "else raise POLICY_LIST_TOPIC_MIN_SCORE")
 
 
