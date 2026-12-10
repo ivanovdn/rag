@@ -158,10 +158,11 @@ def get_llm(model: str | None = None, timeout: float | None = None):
     first.
 
     `timeout` overrides the request timeout for callers whose output is small
-    and whose failure has a cheap fallback (the query rewrite). Such a call is
-    also not retried by the OpenAI client: its default of 3 retries plus
-    llama-index's own retry on timeouts would turn a 20s bound into ~80s on a
-    hung server. Ollama's client does not retry, so it needs nothing.
+    and whose failure has a cheap fallback (the query rewrite, the policy-list
+    check). Such a call is also not retried by the OpenAI client: its default of
+    3 retries plus llama-index's own retry on timeouts would turn a 20s bound
+    into ~80s on a hung server. Ollama's client does not retry, so it needs
+    nothing.
     """
     bounded = timeout is not None
     timeout = float(timeout if bounded else settings.active_request_timeout)

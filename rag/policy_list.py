@@ -93,6 +93,7 @@ def _parse_check(raw: str) -> ListCheck | None:
     shown in the reply. So is a confidence outside 0..1, or a boolean: the floor
     is the only guard between the model and a reply nobody asked for, and a
     percentage, NaN or Infinity would pass it (NaN compares False with anything).
+    A numeric string such as "0.9" is read as its number, as the router reads it.
     """
     json_str = _extract_json(raw)
     if not json_str:
@@ -193,7 +194,10 @@ def topic_policies(question: str) -> TopicList:
     """
     with get_tracer().start_as_current_span(
         "topic_policies",
-        attributes={SpanAttributes.OPENINFERENCE_SPAN_KIND: OpenInferenceSpanKindValues.CHAIN.value},
+        attributes={
+            SpanAttributes.OPENINFERENCE_SPAN_KIND: OpenInferenceSpanKindValues.CHAIN.value,
+            SpanAttributes.INPUT_VALUE: question,
+        },
     ) as span:
         result = _search_topic(question)
         span.set_attribute("topic_policies.status", result.status)

@@ -99,5 +99,6 @@ def test_the_topic_search_is_labelled_in_the_trace(found, monkeypatch):
 
     spans = {s.name: s for s in exporter.get_finished_spans()}
     assert spans["rerank"].parent.span_id == spans["topic_policies"].context.span_id
-    assert spans["topic_policies"].attributes["topic_policies.status"] == "ok"
-    assert spans["topic_policies"].attributes["topic_policies.policy_count"] == 1
+    attributes = spans["topic_policies"].attributes
+    assert (attributes["topic_policies.status"], attributes["topic_policies.policy_count"]) == ("ok", 1)
+    assert attributes["input.value"] == "which policies cover backups?"  # readable without its parent

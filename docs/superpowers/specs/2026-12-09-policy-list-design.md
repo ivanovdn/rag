@@ -146,7 +146,7 @@ list check (new; only when POLICY_LIST_MODE is watch or on)
   - One temperature-0 call through `get_llm(settings.router_llm_model or None)`: a single attempt under its own 20-second timeout, not `retry_transient` (settled after the final review, below).
   - It returns `{"kind": "none|where|all|topic", "topic": "<subject or empty>", "confidence": 0..1}`.
   - The output is parsed with the router's tolerant extractor (`rag.response._extract_json`).
-- **It never raises.** Any failure or unparseable output gives `none`, marked as a fallback. A confidence outside 0..1, or a boolean, counts as unparseable.
+- **It never raises.** Any failure or unparseable output gives `none`, marked as a fallback, with the reason kept (`list_check.error`). A confidence outside 0..1, or a boolean, counts as unparseable; a numeric string such as `"0.9"` is read as its number, as the router reads it.
 - **It resolves to `none` when:**
   - the result is a fallback;
   - confidence is below `POLICY_LIST_CONFIDENCE_FLOOR`;
@@ -258,19 +258,23 @@ list check (new; only when POLICY_LIST_MODE is watch or on)
 2. **Replay gate, before the merge.**
    - **The script:** `scripts/replay_list_check.py`, restored from commit `53b55ed`'s `replay_router.py` and adapted. It's read-only, skips `init_observability()` for the reason that script documents, and prints messages without ever writing them to a file.
    - **Inputs:**
-     - every unique message the router recorded as `in_scope` (Phoenix `classification` spans);
+     - every unique message the router recorded as `in_scope` (Phoenix `classification` spans), read page by page until none is left (`--limit` is an optional cap, and the output says when it left older spans unread);
      - the 92 questions of the Phoenix datasets `chatbot-test-v2`, `e2e-test-v1` and `role-mismatch-v2`, fetched by name through Phoenix's `/v1/datasets` API;
      - committed synthetic phrasings: about 20 list asks across the three kinds, and about 10 rule questions that mention policies.
    - **Output:**
      - for each source, every catch with its kind, confidence and topic;
      - for every `topic` catch, real or synthetic, the policies its reply would list, each with its best rerank score (the topic search runs for real, so this previews actual replies);
+     - for each source, the near misses (a list kind the model gave that resolved to `none`), each marked "under the floor" or "blank topic";
+     - for each source, the failed checks (a timeout or unparseable output, after one retry), each with its reason;
      - the `all` overview built from the live collection;
-     - counts.
+     - counts, ending with "failed checks in all".
    - **The rule, fixed before any run:**
      1. Zero catches among the 92 eval questions.
      2. Every catch among the real messages is a list or location question when read; bare titles are acceptable either way.
      3. At least 6 of the 7 real list strings in "Why" are caught with the expected kind (the first three `where`, the next three `all`, the last `topic`).
      4. At least 80% of the synthetic list asks are caught with the right kind, and no synthetic rule question is caught.
+
+     Rules 1–4 count only when "failed checks in all" is 0: a failed check is no verdict, and counting it as `none` would pass rules 1 and 2 without judging the message. Otherwise run again.
 
      If any rule fails, the prompt or the confidence floor changes and the replay runs again. The branch doesn't merge until it passes. The model on the shared host isn't reproducible from run to run, so one passing run is the gate and the watch week is the check.
 
@@ -314,7 +318,11 @@ list check (new; only when POLICY_LIST_MODE is watch or on)
   - **A confidence outside 0..1 is unparseable.** The floor is the only guard against anti-goal 1, and a percentage, `NaN` or `Infinity` passed it.
   - **The overview reads the titles fresh** (anti-goal 2), as above.
   - **The trace:** the `list_check` span keeps the message and the model's own kind; the topic search is labelled; the recorded output text keeps a link's address.
-  - **The replay** prints the near misses (a list kind the floor turned into `none`) for every source, names the model's kind on every synthetic miss, and says when `--limit` cut the history.
+  - **The replay** prints the near misses for every source, names the model's kind on every synthetic miss, and reads the whole history.
+- **Settled after the second review on 2026-12-10 (my calls):**
+  - **A failed check is no verdict, never a `none`.** The span records why it failed; the replay retries it once, lists those still failing, and rules 1–4 count only at zero failures.
+  - **The trace text's link pattern matches only the renderer's own link shape.** A general pattern backtracked on user text that an escalation reply echoes, stalling the one worker for up to a minute on a large paste.
+  - **The `topic_policies` span records the question it searched,** so it reads on its own.
 
 ## Left to the builder
 

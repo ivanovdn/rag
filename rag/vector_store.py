@@ -355,7 +355,9 @@ def read_policy_titles() -> list[str]:
 
     For the policy-list overview (spec 2026-12-09): a cached list could name a
     policy the bot no longer has. That reply is rare, and one read is a few
-    scroll pages. Raises on any Qdrant error.
+    scroll pages. Ingest re-writes a document by deleting its chunks, then
+    upserting the new ones, so an overview read in that window misses that one
+    document for the seconds it takes. Raises on any Qdrant error.
     """
     return list(_scroll_titles(settings.qdrant_collection))
 
