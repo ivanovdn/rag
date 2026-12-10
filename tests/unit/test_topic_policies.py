@@ -1,4 +1,7 @@
 import pytest
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 import rag.policy_list as pl
 import rag.tools.search_policies as sp
@@ -74,3 +77,27 @@ def test_nothing_above_the_floor_is_no_match(found):
 def test_search_statuses_pass_through(monkeypatch, status):
     monkeypatch.setattr(pl, "prefetch", lambda q, rerank_top_n=None: PrefetchResult(status))
     assert topic_policies("q") == TopicList(status)
+
+
+def test_the_topic_search_is_labelled_in_the_trace(found, monkeypatch):
+    """In watch mode a caught topic question is searched twice. The topic search's
+    embed/search/rerank spans nest under topic_policies, so they never read as the
+    answer's -- and its rerank span's scores are what rule 5 is tuned from."""
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    tracer = provider.get_tracer("test")
+    monkeypatch.setattr(pl, "get_tracer", lambda: tracer)
+    found(("Backup Policy [Internal]", 0.9))
+
+    def _prefetch(question, rerank_top_n=None):
+        with tracer.start_as_current_span("rerank"):
+            return PrefetchResult("ok", "x")
+
+    monkeypatch.setattr(pl, "prefetch", _prefetch)
+    topic_policies("which policies cover backups?")
+
+    spans = {s.name: s for s in exporter.get_finished_spans()}
+    assert spans["rerank"].parent.span_id == spans["topic_policies"].context.span_id
+    assert spans["topic_policies"].attributes["topic_policies.status"] == "ok"
+    assert spans["topic_policies"].attributes["topic_policies.policy_count"] == 1

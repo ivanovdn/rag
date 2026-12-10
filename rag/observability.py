@@ -146,6 +146,7 @@ def record_list_check(
     policies: Sequence[str],
     outcome: str,
     served: bool,
+    message: str,
     error: str = "",
 ) -> None:
     """Emit a Phoenix span for the policy-list check (spec 2026-12-09).
@@ -157,6 +158,7 @@ def record_list_check(
     policies: the names the reply listed -- or, in watch mode, would have listed.
     outcome: the reply's outcome, "" when nothing would be sent; served says whether
              it was. error: why building the reply failed, "" when it did not.
+    message: the user's message in full, as record_classification records it (audit).
     The watch week reads these spans: every message caught, and what it would have got.
     """
     tracer = get_tracer()
@@ -172,6 +174,7 @@ def record_list_check(
         span.set_attribute("list_check.outcome", outcome)
         span.set_attribute("list_check.served", served)
         span.set_attribute("list_check.error", error)
+        span.set_attribute("list_check.message", message)
 
 
 def record_floor_rejection(top_score: float, threshold: float) -> None:

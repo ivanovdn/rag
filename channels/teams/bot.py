@@ -897,6 +897,7 @@ class TeamsBot:
             policies=names,
             outcome=reply.outcome if reply is not None else "",
             served=served,
+            message=text,
             error=error,
         )
         if not served:

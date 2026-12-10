@@ -43,9 +43,10 @@ def test_record_list_check_records_every_attribute(monkeypatch):
     monkeypatch.setattr(obs, "get_tracer", lambda: provider.get_tracer("test"))
 
     obs.record_list_check(kind="topic", model_kind="topic", confidence=0.91, fallback=False, topic="backups", mode="watch",
-                          policies=["Backup Policy", "Password Policy"], outcome="policy_list", served=False)
+                          policies=["Backup Policy", "Password Policy"], outcome="policy_list", served=False,
+                          message="Which policies cover backups?")
     obs.record_list_check(kind="none", model_kind="none", confidence=0.2, fallback=True, topic="", mode="on",
-                          policies=[], outcome="", served=False, error="")
+                          policies=[], outcome="", served=False, message="hi", error="")
 
     first, second = exporter.get_finished_spans()
     assert first.name == "list_check"
@@ -66,7 +67,23 @@ def test_record_list_check_keeps_the_models_own_kind_beside_the_resolved_one(mon
     monkeypatch.setattr(obs, "get_tracer", lambda: provider.get_tracer("test"))
 
     obs.record_list_check(kind="none", model_kind="all", confidence=0.7, fallback=True, topic="", mode="watch",
-                          policies=[], outcome="", served=False)
+                          policies=[], outcome="", served=False, message="Name every policy")
 
     (span,) = exporter.get_finished_spans()
     assert (span.attributes["list_check.kind"], span.attributes["list_check.model_kind"]) == ("none", "all")
+
+
+def test_record_list_check_records_the_message_in_full(monkeypatch):
+    """As the router's span does (router_message): a list check must be auditable
+    against the message that produced it, from the span alone."""
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    monkeypatch.setattr(obs, "get_tracer", lambda: provider.get_tracer("test"))
+
+    obs.record_list_check(kind="all", model_kind="all", confidence=0.9, fallback=False, topic="", mode="watch",
+                          policies=["Backup Policy"], outcome="policy_list", served=False,
+                          message="Got a list of the policies for me?")
+
+    (span,) = exporter.get_finished_spans()
+    assert span.attributes["list_check.message"] == "Got a list of the policies for me?"

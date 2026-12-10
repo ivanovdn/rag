@@ -23,11 +23,13 @@ from dataclasses import dataclass
 from enum import Enum
 
 from llama_index.core.llms import ChatMessage, MessageRole
+from openinference.semconv.trace import OpenInferenceSpanKindValues, SpanAttributes
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 import rag.tools.search_policies as sp  # module globals: never from-import them
 from config import settings
 from rag.agent import get_llm
+from rag.observability import get_tracer
 from rag.policy_catalog import display_name
 from rag.response import _extract_json  # the router's tolerant JSON extractor
 from rag.search_first import prefetch
@@ -179,7 +181,23 @@ def topic_policies(question: str) -> TopicList:
 
     Reads sp._last_search_results right after its own prefetch: the single-worker
     reset-then-read contract the answer path relies on.
+
+    Runs inside a `topic_policies` span: in watch mode a caught topic question is
+    searched twice, and this search's embed/search/rerank spans (the rerank span
+    carries the scores POLICY_LIST_TOPIC_MIN_SCORE is tuned from) must not read
+    as the answer's.
     """
+    with get_tracer().start_as_current_span(
+        "topic_policies",
+        attributes={SpanAttributes.OPENINFERENCE_SPAN_KIND: OpenInferenceSpanKindValues.CHAIN.value},
+    ) as span:
+        result = _search_topic(question)
+        span.set_attribute("topic_policies.status", result.status)
+        span.set_attribute("topic_policies.policy_count", len(result.names))
+        return result
+
+
+def _search_topic(question: str) -> TopicList:
     found = prefetch(question, rerank_top_n=settings.reranker_candidates)
     if found.status != "ok":
         return TopicList(found.status)

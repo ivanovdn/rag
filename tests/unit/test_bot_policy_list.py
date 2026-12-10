@@ -157,3 +157,9 @@ def test_an_unexpected_topic_search_status_is_a_build_failure(monkeypatch):
 def test_a_kind_with_no_list_reply_is_a_build_failure():
     with pytest.raises(ValueError, match="none"):
         bot._build_list_reply(ListKind.NONE, "", "hello")
+
+
+def test_the_record_carries_the_message(monkeypatch, teams_bot):
+    _mode(monkeypatch, "watch"); _check(monkeypatch, ListKind.NONE)
+    teams_bot._answer("chat1", "Can I take my laptop abroad?")
+    assert teams_bot.list_checks[0]["message"] == "Can I take my laptop abroad?"
