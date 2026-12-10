@@ -85,6 +85,7 @@ SYNTHETIC_LIST_ASKS: tuple[tuple[str, str], ...] = (
 )
 
 SYNTHETIC_RULE_QUESTIONS: tuple[str, ...] = (
+    # Rule questions that mention policies.
     "What is the minimum password length in our policy?",
     "Does the acceptable use policy allow personal email at work?",
     "What does our remote work policy require from me?",
@@ -95,6 +96,24 @@ SYNTHETIC_RULE_QUESTIONS: tuple[str, ...] = (
     "Does policy let me expense a taxi home after a late meeting?",
     "What is our policy on using personal phones for work calls?",
     "Give me a list of the steps to report a data breach",
+    # Questions about a subject that never mention policies: the class behind all five
+    # false catches in the first replay (2026-12-10).
+    "What are the approved ways to send large files to a client?",
+    "What kinds of checks are done before someone joins the company?",
+    "What is the company's approach to open-source software?",
+    "Who can see the activity logs from my work laptop?",
+    "Which details about a client project can I post on LinkedIn?",
+    "Which countries are we not allowed to do business with?",
+    "What should I do with paper notes when I leave my desk?",
+    "What are the rules for bringing a visitor into the office?",
+    "Who approves changes to production systems?",
+    "Who keeps the keys to the server room?",
+    # The same, in the phrasings those five false catches used, on other subjects.
+    "What are the recommended methods for securing a home Wi-Fi network?",
+    "What types of records must Team Members keep for each client project?",
+    "What is the Company's approach to managing vendor risk?",
+    "Who has access to the CCTV recordings?",
+    "how do I know which files I can upload to a shared drive?",
 )
 
 _PAGE_SIZE = 500  # classification spans per Phoenix request

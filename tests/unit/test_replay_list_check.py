@@ -51,6 +51,13 @@ def test_the_synthetic_asks_cover_the_three_kinds():
     assert {kind for _, kind in SYNTHETIC_LIST_ASKS} == {"where", "all", "topic"}
 
 
+def test_the_synthetic_rule_questions_include_ones_that_never_mention_policies():
+    """The first replay's five false catches were all questions about a subject that never said
+    "policy". Rule 4 must keep that class, or it passes a prompt that fails rules 1 and 2."""
+    plain = [q for q in SYNTHETIC_RULE_QUESTIONS if "polic" not in q.casefold() and "document" not in q.casefold()]
+    assert len(plain) >= 15, plain
+
+
 def test_find_near_misses_lists_what_the_model_called_a_list_but_resolved_to_none():
     """Under the floor, or a topic with no subject -- never a failed check. A list ask here
     is no prompt problem; a rule question here is how close rules 1 and 2 came to failing."""

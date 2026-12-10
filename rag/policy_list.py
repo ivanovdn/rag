@@ -59,6 +59,8 @@ class ListCheck(BaseModel):
 LIST_CHECK_PROMPT = """\
 You read one message sent to a company's internal policy assistant. Decide whether it asks for the policy documents themselves (where they are, or which ones exist) rather than for what a policy says.
 
+A message that does not mention policies, policy documents or a policy by name is "none", whatever its subject.
+
 Kinds:
 - "where": asks where or how to find, open, download or get policy documents: all of them, or one named policy.
   Examples: "Where are the policy documents kept?", "Is there a link to the policy library?", "How do I open the Travel Policy document?"
@@ -66,8 +68,8 @@ Kinds:
   Examples: "What policies does the company have?", "Give me an overview of our policies"
 - "topic": asks which policies (plural) exist on a subject. Put that subject in "topic", in a few words.
   Examples: "Which policies are about remote work?" (topic "remote work"), "List the policies that cover vendors" (topic "vendors")
-- "none": anything else. That includes: what a policy says, requires or allows; how to do something; a policy title on its own; "which policy covers ...?" about one policy; "do we have a policy on ...?"; how policies are reviewed, approved or enforced; lists of things that are not policies.
-  Examples: "What does the travel policy say about upgrades?", "Can I use my own laptop for client work?", "Expense Policy", "Which policy covers working abroad?", "Do we have a policy on gifts?", "Who approves policy changes?", "Send me the list of approved vendors"
+- "none": anything else. That includes: what a policy says, requires or allows; how to do something; what the company does or recommends about a subject; a policy title on its own; "which policy covers ...?" about one policy; "do we have a policy on ...?"; how policies are reviewed, approved or enforced; lists of things that are not policies.
+  Examples: "What does the travel policy say about upgrades?", "Can I use my own laptop for client work?", "What is the company's stance on flexible hours?", "Who signs off on overtime?", "Expense Policy", "Which policy covers working abroad?", "Do we have a policy on gifts?", "Who approves policy changes?", "Send me the list of approved vendors"
 
 When unsure, choose "none".
 

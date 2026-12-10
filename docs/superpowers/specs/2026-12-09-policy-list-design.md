@@ -260,7 +260,7 @@ list check (new; only when POLICY_LIST_MODE is watch or on)
    - **Inputs:**
      - every unique message the router recorded as `in_scope` (Phoenix `classification` spans), read page by page until none is left (`--limit` is an optional cap, and the output says when it left older spans unread);
      - the 92 questions of the Phoenix datasets `chatbot-test-v2`, `e2e-test-v1` and `role-mismatch-v2`, fetched by name through Phoenix's `/v1/datasets` API;
-     - committed synthetic phrasings: about 20 list asks across the three kinds, and about 10 rule questions that mention policies.
+     - committed synthetic phrasings: about 20 list asks across the three kinds, and 25 rule questions: 10 that mention policies, and 15 about a subject that never mention them (added after the first replay).
    - **Output:**
      - for each source, every catch with its kind, confidence and topic;
      - for every `topic` catch, real or synthetic, the policies its reply would list, each with its best rerank score (the topic search runs for real, so this previews actual replies);
@@ -323,6 +323,12 @@ list check (new; only when POLICY_LIST_MODE is watch or on)
   - **A failed check is no verdict, never a `none`.** The span records why it failed; the replay retries it once, lists those still failing, and rules 1–4 count only at zero failures.
   - **The trace text's link pattern matches only the renderer's own link shape.** A general pattern backtracked on user text that an escalation reply echoes, stalling the one worker for up to a minute on a large paste.
   - **The `topic_policies` span records the question it searched,** so it reads on its own.
+- **Settled after the first replay on 2026-12-10 (my calls):**
+  - **The first replay failed rules 1 and 2** (rules 3 and 4 passed at 7/7 and 20/20, with zero failed checks). Five questions were caught as `topic`: three eval questions and two real ones. All five ask about a subject without mentioning policies, in phrasings like "the Company's approach to …" and "who has access to …".
+  - **The floor could not fix it:** one false catch scored 0.95, the same as the real topic question.
+  - **The prompt gained one rule:** a message that doesn't mention policies, policy documents or a policy by name is `none`. `none` also gained "what the company does or recommends about a subject" and two plain-subject examples; every other definition is unchanged. Two broader wordings were tried on the VM and dropped, because each lost a list ask the committed prompt caught ("Any policies relating to data privacy?", then "Are there policies about working from home?").
+  - **The synthetic set gained 15 rule questions that never mention policies,** five of them in the false catches' phrasings on other subjects. The committed prompt caught 2 of the 15, so they test the class; a unit test keeps at least 15 in the set.
+  - **One known shift, outside the replay:** "Do we have a page that lists all the policies?" now resolves to `all`, not `where` (0.90 either way). The `all` reply carries the link too.
 
 ## Left to the builder
 
