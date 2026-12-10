@@ -53,3 +53,10 @@ def test_html_to_text_keeps_a_bare_less_than_sign():
     from `<` to the next `>` would delete words and can invert the clause."""
     html = "<p><i>\"Records held < 5 years must be kept; those > 7 years destroyed.\"</i></p>"
     assert html_to_text(html) == '"Records held < 5 years must be kept; those > 7 years destroyed."'
+
+
+def test_html_to_text_keeps_a_links_address_beside_its_text():
+    """The Phoenix output column is the record of what a user was sent; for a
+    policy-list reply the link's address is the point of the reply."""
+    html = '<p>All company policies are published on the <a href="https://example.test/p?a=1&amp;b=2">policies page</a>.</p>'
+    assert html_to_text(html) == "All company policies are published on the policies page (https://example.test/p?a=1&b=2)."
