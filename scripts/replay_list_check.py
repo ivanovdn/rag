@@ -273,6 +273,11 @@ def main() -> None:
     # 1. Real messages (rules 2 and 3).
     catches = find_catches(real, check)
     print(f"\n== real in_scope messages: {len(real)} unique, {len(catches)} caught")
+    if len(rows) >= args.limit:
+        # Spans come newest first, so the cut is silent otherwise: rules 2 and 3
+        # would be judged on a sample that looks complete.
+        print(f"note: read only the newest {args.limit} classification spans; older messages "
+              f"were not checked -- raise --limit")
     for message, kind, confidence, topic in catches:
         print(_catch_line(message, kind, confidence, topic))
         if kind == "topic":

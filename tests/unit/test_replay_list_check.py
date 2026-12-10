@@ -1,4 +1,7 @@
-from rag.policy_list import LIST_CHECK_PROMPT
+import sys
+
+import scripts.replay_list_check as replay
+from rag.policy_list import LIST_CHECK_PROMPT, ListCheck, ListKind, TopicList
 from scripts.replay_list_check import (
     SYNTHETIC_LIST_ASKS, SYNTHETIC_RULE_QUESTIONS, find_below_floor, find_catches, in_scope_messages,
     synthetic_report,
@@ -50,3 +53,29 @@ def test_find_below_floor_lists_what_the_model_called_a_list_but_resolved_to_non
     is a near miss on rules 1 and 2."""
     verdicts = {"a": ("none", 0.7, "", "all"), "b": ("none", 0.95, "", "none"), "c": ("all", 0.9, "", "all")}
     assert find_below_floor(["a", "b", "c", "a"], lambda m: verdicts[m]) == [("a", "all", 0.7, "")]
+
+
+def _run_main(monkeypatch, capsys, rows, limit):
+    """main() end to end, every input and the LLM stubbed: nothing else executes it."""
+    monkeypatch.setattr(replay, "fetch_classifications", lambda url, project, limit: rows)
+    monkeypatch.setattr(replay, "fetch_dataset_questions", lambda url, name: ["Can I install software?"])
+    monkeypatch.setattr(replay, "check_list", lambda message: ListCheck(kind=ListKind.NONE, confidence=0.95))
+    monkeypatch.setattr(replay, "topic_policies", lambda message: TopicList("no_match"))
+    monkeypatch.setattr(replay, "read_policy_titles", lambda: ["Backup Policy [Internal]"])
+    monkeypatch.setattr(sys, "argv", ["replay_list_check.py", "--limit", str(limit), "--datasets", "chatbot-test-v2"])
+    replay.main()
+    return capsys.readouterr().out
+
+
+def test_the_replay_runs_end_to_end(monkeypatch, capsys):
+    out = _run_main(monkeypatch, capsys, ROWS, limit=1000)
+    for header in ("== real in_scope messages: 2 unique, 0 caught", "== dataset chatbot-test-v2: 1 questions",
+                   "== synthetic", "== overview: 1 policies"):
+        assert header in out
+    assert "raise --limit" not in out
+
+
+def test_the_replay_says_when_it_read_only_the_newest_spans(monkeypatch, capsys):
+    """Rules 2 and 3 judge every real message; at --limit the oldest were never read."""
+    out = _run_main(monkeypatch, capsys, ROWS, limit=len(ROWS))
+    assert f"read only the newest {len(ROWS)} classification spans" in out and "raise --limit" in out
