@@ -75,9 +75,20 @@ def test_render_escalation_says_no_policy_and_claims_no_forwarding():
     assert "<div" not in html  # Teams-safe tags only
 
 
+def test_render_escalation_points_to_the_appropriate_team_not_compliance():
+    """Questions reach the bot on IT, HR and office matters too, so the reply
+    names no single team (owner, 2026-12-14)."""
+    html = render_escalation("Can I install software?")
+    assert "<p>Try rephrasing your question, or contact the appropriate team directly.</p>" in html
+    assert "Compliance" not in html
+
+
 def test_render_error_includes_error_text():
     html = render_error("Q?", "boom")
     assert "Compliance lookup failed" in html
+    # Same as the no-policy reply: no single team (owner, 2026-12-14).
+    assert "<p>Please try again or contact the appropriate team directly.</p>" in html
+    assert "Compliance team" not in html
     assert "boom" in html
 
 
@@ -143,6 +154,9 @@ def test_ack_carries_the_how_to():
     assert "Ask your question in plain English." in HOW_TO_HTML
     assert "one message" in HOW_TO_HTML  # statelessness hint
     assert "Lookups take ~10–30 seconds." in HOW_TO_HTML
+    # Second to last: the start hint stays the list's closing line (owner, 2026-12-14).
+    assert ("<li>AI responses may be inaccurate. Please check the quoted policy.</li>\n"
+            "<li>Type <code>start</code> anytime to see this again.</li>\n</ul>") in HOW_TO_HTML
     assert "30–60" not in ACK_HTML
     assert "<div" not in ACK_HTML  # Teams-safe tags only
 

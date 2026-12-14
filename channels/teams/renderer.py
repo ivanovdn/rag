@@ -25,6 +25,7 @@ HOW_TO_HTML = """<p><b>How to use</b></p>
 <li>Ask your question in plain English.</li>
 <li>I don't remember earlier messages yet — put your whole question in one message.</li>
 <li>Lookups take ~10–30 seconds.</li>
+<li>AI responses may be inaccurate. Please check the quoted policy.</li>
 <li>Type <code>start</code> anytime to see this again.</li>
 </ul>"""
 
@@ -147,7 +148,7 @@ def render_escalation(question: str) -> str:
     return (
         "<p><b>I couldn't find a policy that answers this.</b></p>"
         f"<p><b>Question:</b> {question}</p>"
-        "<p>Try rephrasing your question, or contact the Compliance team directly.</p>"
+        "<p>Try rephrasing your question, or contact the appropriate team directly.</p>"
     )
 
 
@@ -157,7 +158,7 @@ def render_error(question: str, error: str) -> str:
         "<p><b>Compliance lookup failed</b></p>"
         f"<p><b>Question:</b> {question}</p>"
         f"<p>{error}</p>"
-        "<p>Please try again or contact the Compliance team directly.</p>"
+        "<p>Please try again or contact the appropriate team directly.</p>"
     )
 
 
