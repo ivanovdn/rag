@@ -82,3 +82,19 @@ def test_policy_titles_are_distinct_sorted_and_read_once(monkeypatch):
     assert len(fake.scrolls) == 2  # two pages, once — the second call is cached
     assert fake.scrolls[0]["with_payload"] == ["doc_title"]
     assert fake.scrolls[0]["with_vectors"] is False
+
+
+def test_read_policy_titles_reads_the_collection_on_every_call(monkeypatch):
+    """The policy-list overview's source. Nothing restarts the bot after an ingest,
+    and a cached list could name a policy it no longer has (spec 2026-12-09, anti-goal 2)."""
+    class _P:
+        def __init__(self, t):
+            self.payload = {"doc_title": t}
+
+    fake = _FakeClient(scroll_pages=[([_P("B"), _P("A")], None), ([_P("A")], None)])
+    monkeypatch.setattr(vs, "get_qdrant_client", lambda: fake)
+    monkeypatch.setattr(vs.settings, "qdrant_collection", "titles_test_collection")
+    vs._policy_titles.cache_clear()
+
+    assert vs.read_policy_titles() == ["A", "B"]
+    assert vs.read_policy_titles() == ["A"]  # B was removed by an ingest since

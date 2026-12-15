@@ -4,29 +4,42 @@ Takes ComplianceAnswer dicts from the RAG pipeline and renders
 Teams-compatible HTML.
 """
 
+import html
+from collections.abc import Sequence
 
+
+# The greeting reply. The how-to is not here: a greeting already got an ack
+# carrying it (see ACK_HTML).
 WELCOME_HTML = """<p><b>Trinetix Compliance Q&amp;A bot</b></p>
 
 <p>Hi! I quote policy rather than interpret it, so I won't give you a
 personal ruling — I point you to the exact <b>policy</b>, <b>section</b>,
-and <b>clause</b>.</p>
+and <b>clause</b>.</p>"""
 
-<hr>
-
-<p><b>How to use</b></p>
+# Lives on every ack (owner, 2026-12-08: not everyone greets the bot, so in the
+# welcome alone it reached too few users). Wait time measured from Phoenix:
+# answered questions took 11-28s after the 2026-12-04 cut-off fix, plus up to 5s
+# before the poll sees the message — re-measure when the pipeline changes.
+HOW_TO_HTML = """<p><b>How to use</b></p>
 <ul>
 <li>Ask your question in plain English.</li>
 <li>I don't remember earlier messages yet — put your whole question in one message.</li>
-<li>Lookups take ~30–60 seconds.</li>
+<li>Lookups take ~10–30 seconds.</li>
+<li>AI responses may be inaccurate. Please check the quoted policy.</li>
 <li>Type <code>start</code> anytime to see this again.</li>
 </ul>"""
+
+# The start/help reply. A command gets no ack, so it carries the how-to itself —
+# the same text the welcome showed before the how-to moved to the ack.
+HELP_HTML = f"{WELCOME_HTML}\n\n<hr>\n\n{HOW_TO_HTML}"
 
 # Sent by the poll thread the moment a message is seen — before routing, so it
 # must read correctly whether the reply turns out to be an answer, a greeting,
 # or an out-of-scope redirect.
 ACK_HTML = (
     "<p><b>Got your message.</b><br>"
-    "<i>Looking into it — this can take up to a minute.</i></p>"
+    "<i>Looking into it…</i></p>\n"
+    + HOW_TO_HTML
 )
 
 # Shown when a backend (policy DB / models) is transiently unreachable.
@@ -74,7 +87,6 @@ def render_answer(result: dict) -> str:
     Multiple citations are separated with <hr>.
     """
     citations = result.get("citations", [])
-    answer = result.get("answer", "")
 
     if not citations:
         # Second line of defence. The bot escalates an uncited answer before it
@@ -117,20 +129,26 @@ def render_answer(result: dict) -> str:
         parts.append(f"<p>{'<br>'.join(location_lines)}</p>")
 
         if quote:
-            parts.append(f"<p><i>\"{quote}\"</i></p>")
+            # lead_in (rag/quotes.py): the line introducing the list this quote is an
+            # item of, verbatim from the same source, so a fragment reads as a sentence.
+            lead_in = c.get("lead_in")
+            shown = f"{lead_in} {quote}" if lead_in else quote
+            parts.append(f"<p><i>\"{shown}\"</i></p>")
 
     return "\n".join(parts)
 
 
-def render_escalation(question: str, result: dict) -> str:
-    """Render an escalation response."""
-    reason = result.get("escalation", {}).get("reason", "No relevant policy found.")
+def render_escalation(question: str) -> str:
+    """Render the no-policy reply for every escalation outcome.
+
+    Claims no forwarding: email escalation is not built (owner, 2026-12-09). Shows
+    no reason: the model's escalation.reason is an internal note ("The user is
+    asking…", "Source 1 mentions…"); it stays in the trace, not in the reply.
+    """
     return (
-        "<p><b>Escalated to Compliance Team</b></p>"
+        "<p><b>I couldn't find a policy that answers this.</b></p>"
         f"<p><b>Question:</b> {question}</p>"
-        f"<p><b>Reason:</b> {reason}</p>"
-        "<p>Your question has been forwarded to the Compliance team. "
-        "They will follow up with you directly.</p>"
+        "<p>Try rephrasing your question, or contact the appropriate team directly.</p>"
     )
 
 
@@ -140,16 +158,72 @@ def render_error(question: str, error: str) -> str:
         "<p><b>Compliance lookup failed</b></p>"
         f"<p><b>Question:</b> {question}</p>"
         f"<p>{error}</p>"
-        "<p>Please try again or contact the Compliance team directly.</p>"
+        "<p>Please try again or contact the appropriate team directly.</p>"
     )
 
 
-RATING_PROMPT_HTML = (
-    "<p><i>Was this helpful? Reply "
-    "<b>-1</b> (should have been escalated), "
-    "<b>0</b> (wrong), "
-    "<b>1</b> (partially), or "
-    "<b>2</b> (correct)</i></p>"
-)
+# --- Policy-list replies (docs/superpowers/specs/2026-12-09-policy-list-design.md) ---
+# Built in code from the collection's titles: the model never writes a list.
+# Editable: reword freely; it must stay valid Teams-limited HTML. Every inserted
+# value is escaped -- titles contain "&", the topic comes from the model, and the
+# URL goes inside an attribute.
 
-RATING_THANKS_HTML = "<p><i>Thanks for the feedback!</i></p>"
+# Last in every list reply.
+ASK_SPECIFIC_HTML = "<p>Ask me a specific question and I'll quote the exact clause.</p>"
+
+# The topic is the model's words; a long one is cut so the header stays one line.
+_TOPIC_MAX_CHARS = 60
+
+
+def _text(value: str) -> str:
+    return html.escape(value, quote=False)
+
+
+def _link_html(url: str) -> str:
+    """The policies-page line, or nothing while POLICIES_PAGE_URL is blank."""
+    if not url:
+        return ""
+    return (
+        "<p>All company policies are published on the "
+        f'<a href="{html.escape(url, quote=True)}">policies page</a>.</p>'
+    )
+
+
+def _topic_html(topic: str) -> str:
+    topic = " ".join(topic.split())
+    if len(topic) > _TOPIC_MAX_CHARS:
+        topic = topic[: _TOPIC_MAX_CHARS - 1] + "…"
+    return _text(topic)
+
+
+def render_policy_location(url: str) -> str:
+    """Where the policies are published."""
+    return "<p><b>📚 Company policies</b></p>" + _link_html(url) + ASK_SPECIFIC_HTML
+
+
+def render_policy_overview(groups: list[tuple[str, list[str]]], url: str) -> str:
+    """Every policy, grouped by topic; the count is the number of names listed."""
+    count = sum(len(names) for _, names in groups)
+    parts = [f"<p><b>📚 Company policies ({count})</b></p>", _link_html(url)]
+    for group, names in groups:
+        parts.append(f"<p><b>{_text(group)}</b><br>{', '.join(_text(n) for n in names)}</p>")
+    parts.append(ASK_SPECIFIC_HTML)
+    return "".join(parts)
+
+
+def render_policy_topic(topic: str, names: Sequence[str], url: str) -> str:
+    """The policies most related to a topic, best first."""
+    items = "".join(f"<li>{_text(name)}</li>" for name in names)
+    return (
+        f"<p><b>Policies most related to “{_topic_html(topic)}”:</b></p>"
+        f"<ul>{items}</ul>" + _link_html(url) + ASK_SPECIFIC_HTML
+    )
+
+
+def render_policy_topic_empty(topic: str, url: str) -> str:
+    """No policy cleared the search for a topic."""
+    return (
+        f"<p><b>I couldn't find policies on “{_topic_html(topic)}”.</b></p>"
+        "<p>Ask me <i>which policies do you have?</i> to see them all.</p>"
+        + _link_html(url) + ASK_SPECIFIC_HTML
+    )

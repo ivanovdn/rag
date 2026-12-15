@@ -17,6 +17,7 @@ microseconds next to a multi-second answer.
 import hashlib
 
 import rag.agent as agent
+import rag.policy_list as policy_list
 import rag.query_rewrite as query_rewrite
 import rag.reranker as reranker
 import rag.router as router
@@ -82,6 +83,16 @@ def rewrite_identity() -> dict[str, str]:
     return {"query_rewrite": mode, "rewrite_prompt_sha12": sha12(prompt) if prompt else ""}
 
 
+
+def llm_options_identity() -> dict[str, str]:
+    """The Ollama window and reply cap that served a request, so a trace or an
+    experiment says which configuration it ran under (plan 2026-12-04)."""
+    return {
+        "ollama_num_ctx": str(settings.ollama_num_ctx),
+        "ollama_num_predict": str(settings.ollama_num_predict),
+    }
+
+
 def reranker_identity() -> dict[str, str]:
     """The reranker prompt as sent: instruction plus the backend's wrapper.
 
@@ -104,6 +115,10 @@ def reranker_identity() -> dict[str, str]:
 
 def router_prompt_sha12() -> str:
     return sha12(router.ROUTER_SYSTEM_PROMPT)
+
+
+def list_check_prompt_sha12() -> str:
+    return sha12(policy_list.LIST_CHECK_PROMPT)
 
 
 def llm_digest12() -> str:

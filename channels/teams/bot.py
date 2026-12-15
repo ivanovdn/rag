@@ -10,25 +10,29 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import NamedTuple
 
 import requests
 
 from config import settings
 from rag.model_digest import ollama_model_digest
-from channels.teams.utils import safe_get_nested, strip_html
+from rag.quotes import add_lead_ins
+from channels.teams.utils import html_to_text, safe_get_nested, strip_html
 from channels.teams.renderer import (
     ACK_HTML,
-    RATING_PROMPT_HTML,
-    RATING_THANKS_HTML,
+    HELP_HTML,
     WELCOME_HTML,
     render_answer,
     render_escalation,
     render_error,
     render_out_of_scope,
+    render_policy_location,
+    render_policy_overview,
+    render_policy_topic,
+    render_policy_topic_empty,
     render_unavailable,
     render_unintelligible,
 )
-from channels.teams.feedback import save_feedback
 
 GRAPH_API = "https://graph.microsoft.com/v1.0"
 STATE_FILE = Path("channels/teams/data/bot_state.json")
@@ -45,6 +49,12 @@ _CHATS_PAGE_SIZE = 50
 # line and an incomplete cycle, never a hang.
 _CHATS_MAX_PAGES = 20      # /me/chats: bounds a cyclic/self-referential nextLink
 _MESSAGES_MAX_PAGES = 10   # per-chat messages: bounds how far back a burst pages
+# A chat is skipped on its preview's time only when that time is this far before
+# last_check. The chats that need the skip are dormant -- hours or days old -- so the
+# margin costs nothing, and it absorbs any rounding or skew between the preview's
+# createdDateTime and the message's own, which has not been checked against live
+# Graph (the 2026-10-07 probe confirmed the field is present, not its precision).
+_PREVIEW_SKIP_MARGIN = timedelta(seconds=60)
 
 # Branch review Fix D: this reach constant sets a ceiling on outage recovery,
 # not just burst handling. Once an outage runs longer than roughly
@@ -63,8 +73,6 @@ _MESSAGES_MAX_PAGES = 10   # per-chat messages: bounds how far back a burst page
 # would be the bug.
 _ABNORMAL_PROCESSED_MESSAGES_MULTIPLIER = 10
 
-_VALID_RATINGS = {"-1", "0", "1", "2"}
-
 # Shutdown sentinel for _work_q. A unique object rather than None so a malformed
 # job can never be mistaken for it: the only producer is _graceful_shutdown, and
 # its job is to unblock a worker parked in the blocking _work_q.get() so the
@@ -77,11 +85,6 @@ _WORKER_STOP = object()
 # here would pull qdrant_client/openai into this module's header (observability-first).
 # The poll thread's ack goes through the same call, so this must not become a stall.
 _GRAPH_RETRY_BACKOFFS: tuple[float, ...] = (0.5, 1.0)
-
-# Pending ratings: chat_id → context dict
-# Lost on restart — acceptable
-_pending_ratings: dict[str, dict] = {}
-
 
 def _message_key(chat_id, message_id):
     """Identify a message by chat AND id.
@@ -100,7 +103,8 @@ def _run_rag(question: str) -> dict:
 
     Outcomes:
       - {"status": "unavailable"}            transient backend failure (retried)
-      - {"answer", "citations", "escalation"} normal ComplianceAnswer
+      - {"answer", "citations", "escalation", ...}  rag.response.parse_agent_response's dict;
+        "answer" is built from the citations, never the model's own text
     """
     # Deferred imports: init_observability() (start_teams_bot.py) must run before LlamaIndex loads.
     import asyncio
@@ -125,8 +129,8 @@ def _run_rag(question: str) -> dict:
         # outcome breakdown — before landing in _worker_loop's catch-all, which
         # sends a generic "something went wrong" reply instead of the
         # escalation the spec promises. Truncated like the transient branch's
-        # log message below: an exception string can be arbitrarily long, and
-        # render_escalation interpolates `reason` into HTML unescaped.
+        # log message below: an exception string can be arbitrarily long. The
+        # reply never shows it (render_escalation takes no reason).
         print(f"RAG pipeline error (retrieval): {e}")
         msg = str(e)
         if len(msg) > 200:
@@ -176,7 +180,22 @@ def _run_rag(question: str) -> dict:
             "escalation": {"needed": True, "reason": str(e)},
         }
 
-    return parse_agent_response(str(response))
+    result = parse_agent_response(str(response))
+    try:
+        return add_lead_ins(result, pre.sources)
+    except Exception as e:
+        # The lead-in is cosmetic (rag/quotes.py): a bug in it must never cost the answer.
+        print(f"[worker] WARNING: lead-in step failed, answer sent without it: {type(e).__name__}: {e}")
+        return result
+
+
+def _polling_summary() -> str:
+    """The startup line saying how often Graph is polled."""
+    fast, idle = settings.teams_poll_interval, settings.teams_idle_poll_interval
+    if fast == idle:
+        return f"Polling every {fast}s, around the clock"
+    start, end = settings.teams_business_hours_start_utc, settings.teams_business_hours_end_utc
+    return f"Polling every {fast}s ({start:02d}-{end:02d} UTC Mon-Fri), {idle}s otherwise"
 
 
 def _startup_identity() -> tuple[list[str], str]:
@@ -208,6 +227,15 @@ def _startup_identity() -> tuple[list[str], str]:
             "openai-compatible, no digest to read)"
         )
         return lines, ""
+
+    from rag.agent import request_budget_ok  # deferred: observability-first, like _answer's
+
+    if not request_budget_ok(settings.ollama_num_ctx, settings.ollama_num_predict):
+        lines.append(
+            f"WARNING: OLLAMA_NUM_PREDICT={settings.ollama_num_predict} does not fit beside the "
+            f"largest observed prompt in OLLAMA_NUM_CTX={settings.ollama_num_ctx}; long prompts "
+            "will be trimmed by Ollama"
+        )
 
     url = settings.active_ollama_url
     expected = settings.llm_model_digest.strip().lower()
@@ -241,6 +269,82 @@ def _startup_identity() -> tuple[list[str], str]:
 
 def _identity_lines() -> list[str]:
     return _startup_identity()[0]
+
+
+# Outcomes where the user did not get what the bot is for: an outage, an answer
+# that could not be read, or one that cited nothing. A model's own escalation is
+# not here -- that is the bot working as designed.
+_FAILED_OUTCOMES = frozenset({"unavailable", "escalated_parse_failure", "escalated_ungrounded"})
+
+
+def _finish_request_span(span, meta: dict, outcome: str, html: str, delivered: bool) -> None:
+    """Fill the root span's Phoenix columns: output, metadata, status.
+
+    output is exactly the reply sent, as plain text. Called after the send, so
+    `delivered` is known. Never called on an exception: start_as_current_span
+    marks those ERROR itself, and an OK set here first would make that ERROR a
+    no-op (OTel treats OK as final).
+    """
+    # Deferred: observability-first, like _answer's imports.
+    from openinference.semconv.trace import OpenInferenceMimeTypeValues, SpanAttributes
+    from opentelemetry.trace import Status, StatusCode
+
+    span.set_attribute(SpanAttributes.OUTPUT_VALUE, html_to_text(html))
+    span.set_attribute(SpanAttributes.OUTPUT_MIME_TYPE, OpenInferenceMimeTypeValues.TEXT.value)
+    span.set_attribute(SpanAttributes.METADATA, json.dumps({**meta, "outcome": outcome, "delivered": delivered}))
+    if not delivered:
+        span.set_status(Status(StatusCode.ERROR, "reply not delivered"))
+    elif outcome in _FAILED_OUTCOMES:
+        span.set_status(Status(StatusCode.ERROR, outcome))
+    else:
+        span.set_status(Status(StatusCode.OK))
+
+
+class _ListReply(NamedTuple):
+    """A policy-list reply, in _reply's terms. `log` is the "[worker] ..." success line."""
+
+    outcome: str
+    html: str
+    log: str
+    retry: bool = False
+
+
+def _build_list_reply(kind, topic: str, question: str) -> tuple[list[str], _ListReply | None]:
+    """The reply for a policy-list question, and the policy names it lists.
+
+    A reply of None means answer normally: "where" with no POLICIES_PAGE_URL has
+    nothing to point to. Raises on any failure -- _policy_list records it and
+    answers normally, so a list failure is never worse than today. The names
+    come from the collection, never from the model.
+    """
+    # Deferred: init_observability() must run before LlamaIndex loads, as in _run_rag.
+    from rag.policy_catalog import group_titles
+    from rag.policy_list import ListKind, topic_policies
+    from rag.vector_store import read_policy_titles
+
+    url = settings.policies_page_url
+    if kind == ListKind.WHERE:
+        if not url:
+            return [], None
+        return [], _ListReply("policy_list", render_policy_location(url), "Policy location reply sent")
+    if kind == ListKind.ALL:
+        groups = group_titles(read_policy_titles())
+        if not groups:
+            raise ValueError("the collection has no policy titles")
+        names = [name for _, members in groups for name in members]
+        return names, _ListReply("policy_list", render_policy_overview(groups, url), "Policy overview reply sent")
+    if kind == ListKind.TOPIC:
+        found = topic_policies(question)
+        if found.status == "unavailable":
+            return [], _ListReply("unavailable", render_unavailable(), "Unavailable notice sent", True)
+        if found.status == "no_match":
+            return [], _ListReply("policy_list", render_policy_topic_empty(topic, url),
+                                  "Policy topic reply sent (no match)")
+        if found.status == "ok":
+            return list(found.names), _ListReply("policy_list", render_policy_topic(topic, found.names, url),
+                                                 "Policy topic reply sent")
+        raise ValueError(f"unexpected topic search status {found.status!r}")
+    raise ValueError(f"no list reply for kind {kind!r}")
 
 
 class TeamsBot:
@@ -559,8 +663,8 @@ class TeamsBot:
         the steady state — a quiet chat's newest teams_messages_page_size messages
         already reach back past last_check — but two things make a burst of more
         than N messages in one chat ordinary rather than exotic: the idle interval
-        is up to teams_idle_poll_interval seconds, and the bot itself posts 3
-        replies (ack, answer, rating prompt) into the same chat per question. A
+        is up to teams_idle_poll_interval seconds, and the bot itself posts 2
+        replies (ack, answer) into the same chat per question. A
         fixed small page then silently drops the oldest messages in the burst, and
         also breaks restart re-delivery: a message correctly held in-flight and
         rewound in the persisted watermark becomes unfetchable once enough newer
@@ -632,30 +736,11 @@ class TeamsBot:
         text = message_text.strip()
 
         if text.lower() in ("start", "/start", "help", "/help"):
-            _pending_ratings.pop(chat_id, None)
-            self._send_message(chat_id, WELCOME_HTML)
+            self._send_message(chat_id, HELP_HTML)
             return True
 
         if text == "[media/emoji]":
             return True
-
-        # Check if this is a rating for a pending answer
-        if chat_id in _pending_ratings and text in _VALID_RATINGS:
-            ctx = _pending_ratings.pop(chat_id)
-            save_feedback(
-                question=ctx["question"],
-                answer=ctx["answer"],
-                citations=ctx["citations"],
-                rating=int(text),
-                user=ctx["user"],
-                chat_id=chat_id,
-            )
-            self._send_message(chat_id, RATING_THANKS_HTML)
-            print(f"Feedback saved: rating={text} for '{ctx['question'][:50]}...'")
-            return True
-
-        # Not a rating — clear any pending state and hand off as a question.
-        _pending_ratings.pop(chat_id, None)
 
         if message_key and created_time:
             with self._inflight_lock:
@@ -760,8 +845,10 @@ class TeamsBot:
         The digest is the one read at startup -- the banner says so if it moved.
         """
         from rag.run_identity import (  # deferred: observability-first
+            llm_options_identity,
             prompt_identity,
             reranker_identity,
+            list_check_prompt_sha12,
             rewrite_identity,
             router_prompt_sha12,
         )
@@ -770,13 +857,70 @@ class TeamsBot:
             "identity.git_commit": settings.git_commit,
             "identity.llm_digest_at_startup": self._llm_digest_at_startup,
             "identity.router_prompt_sha12": router_prompt_sha12(),
+            "identity.list_check_prompt_sha12": list_check_prompt_sha12(),
             **{f"identity.{k}": v for k, v in prompt_identity().items()},
             **{f"identity.{k}": v for k, v in rewrite_identity().items()},
+            **{f"identity.{k}": v for k, v in llm_options_identity().items()},
             **{f"identity.{k}": v for k, v in reranker_identity().items()},
             "identity.reranker_doc_header": (
                 str(settings.reranker_doc_header).lower() if settings.reranker_enabled else ""
             ),
         }
+
+    def _reply(self, span, meta, chat_id, outcome, html, log, retry=False):
+        """Send one of _answer's fixed replies and close the
+        root span with it. `log` is the "[worker] ..." success line."""
+        span.set_attribute("compliance_request.outcome", outcome)
+        sent = bool(self._send_message(chat_id, html, retry=retry))
+        _finish_request_span(span, meta, outcome, html, sent)
+        if sent:
+            print(f"[worker] {log}")
+        return sent
+
+    def _policy_list(self, text, meta):
+        """The policy-list check for an in_scope message (spec 2026-12-09).
+
+        Returns the reply to send, or None to answer normally. None in watch mode,
+        where the reply is built and recorded but not sent, and None after any
+        failure, which is recorded and never costs the user the normal answer.
+        """
+        from rag.observability import record_list_check  # deferred: observability-first
+        from rag.policy_list import ListKind, check_list, resolve_list
+
+        check = check_list(text)
+        kind = resolve_list(check, settings.policy_list_confidence_floor)
+        meta["list_kind"] = kind.value
+        meta["list_confidence"] = check.confidence
+
+        # A failed check resolves to NONE, so it never reaches the build: one error slot serves both.
+        names, reply, error = [], None, check.error
+        if kind != ListKind.NONE:
+            try:
+                names, reply = _build_list_reply(kind, check.topic, text)
+            except Exception as exc:
+                error = f"{type(exc).__name__}: {exc}"[:200]
+                print(f"[worker] Policy list build failed, answering normally: {error}")
+
+        served = settings.policy_list_mode == "on" and reply is not None
+        record_list_check(
+            kind=kind.value,
+            model_kind=check.kind.value,
+            confidence=check.confidence,
+            # As the router's: the safe default overrode the model, or the check failed.
+            fallback=(kind != check.kind or check.fallback),
+            topic=check.topic,
+            mode=settings.policy_list_mode,
+            policies=names,
+            outcome=reply.outcome if reply is not None else "",
+            served=served,
+            message=text,
+            error=error,
+        )
+        if not served:
+            return None
+        if reply.outcome == "policy_list":
+            meta["policies_listed"] = len(names)
+        return reply
 
     def _answer(self, chat_id, text, sender_name="Unknown", queued_at=None):
         """Worker thread: route, run RAG, reply. Never called from the poll loop.
@@ -789,7 +933,7 @@ class TeamsBot:
         # LlamaIndex loads, so this module never imports anything observability-adjacent
         # at module level — same reasoning as the deferred imports below and in _run_rag.
         from rag.observability import get_tracer
-        from openinference.semconv.trace import OpenInferenceSpanKindValues, SpanAttributes
+        from openinference.semconv.trace import OpenInferenceMimeTypeValues, OpenInferenceSpanKindValues, SpanAttributes
 
         tracer = get_tracer()
         # What the user actually waited before any work started. This span measures
@@ -798,6 +942,7 @@ class TeamsBot:
         # someone at depth 5 waiting ~35s while their span honestly reported ~7s.
         # Sort traces by this to find who had a bad time; span duration alone hides it.
         queue_wait_ms = round((time.monotonic() - queued_at) * 1000) if queued_at is not None else 0
+        meta = {"queue_wait_ms": queue_wait_ms, "build": settings.git_commit}
         # One root span for the whole request, opened before the router call and made
         # "current" (start_as_current_span attaches it) so every span started
         # underneath it — the router's own classification span, and, via _run_rag,
@@ -810,9 +955,16 @@ class TeamsBot:
             attributes={
                 SpanAttributes.OPENINFERENCE_SPAN_KIND: OpenInferenceSpanKindValues.CHAIN.value,
                 # Full message text recorded deliberately, matching record_classification's
-                # audit convention for this compliance bot. Never chat id or sender name —
-                # those identify a person and the span does not need them.
+                # audit convention for this compliance bot. input.value is the same text
+                # under the name Phoenix shows as the trace's input.
                 "compliance_request.question": text,
+                SpanAttributes.INPUT_VALUE: text,
+                SpanAttributes.INPUT_MIME_TYPE: OpenInferenceMimeTypeValues.TEXT.value,
+                # Who asked, by the owner's decision of 2026-12-04: the same display
+                # names are already in feedback.jsonl, and Phoenix runs on the company
+                # network. session.id groups one chat's questions in the Sessions view.
+                SpanAttributes.SESSION_ID: chat_id,
+                SpanAttributes.USER_ID: sender_name,
                 "compliance_request.queue_wait_ms": queue_wait_ms,
                 **self._identity_attributes(),
             },
@@ -830,6 +982,8 @@ class TeamsBot:
                     fallback=(category != decision.category or decision.fallback),
                     message=text,
                 )
+                meta["router_category"] = category.value
+                meta["router_confidence"] = decision.confidence
 
                 # These three report their send like every other path out of _answer, so a
                 # failed delivery reaches the worker's ERROR log instead of being silent.
@@ -839,34 +993,27 @@ class TeamsBot:
                 # first message during onboarding — was indistinguishable in the log from
                 # a dropped one. Same "[worker] ... sent" shape as the two below.
                 if category == Category.GREETING:
-                    span.set_attribute("compliance_request.outcome", "greeting")
-                    sent = self._send_message(chat_id, WELCOME_HTML)
-                    if sent:
-                        print("[worker] Greeting reply sent")
-                    return bool(sent)
+                    return self._reply(span, meta, chat_id, "greeting", WELCOME_HTML, "Greeting reply sent")
                 if category == Category.OUT_OF_SCOPE:
-                    span.set_attribute("compliance_request.outcome", "out_of_scope")
-                    sent = self._send_message(chat_id, render_out_of_scope())
-                    if sent:
-                        print("[worker] Out-of-scope reply sent")
-                    return bool(sent)
+                    return self._reply(span, meta, chat_id, "out_of_scope", render_out_of_scope(), "Out-of-scope reply sent")
                 if category == Category.UNINTELLIGIBLE:
-                    span.set_attribute("compliance_request.outcome", "unintelligible")
-                    sent = self._send_message(chat_id, render_unintelligible())
-                    if sent:
-                        print("[worker] Unintelligible reply sent")
-                    return bool(sent)
-                # Category.IN_SCOPE falls through to the RAG pipeline below.
+                    return self._reply(span, meta, chat_id, "unintelligible", render_unintelligible(), "Unintelligible reply sent")
+                # IN_SCOPE. A question asking for the policies themselves may get a
+                # reply built in code instead (spec 2026-12-09). None means answer
+                # normally, which is also where every list failure ends up.
+                if settings.policy_list_runs:
+                    listed = self._policy_list(text, meta)
+                    if listed is not None:
+                        return self._reply(span, meta, chat_id, listed.outcome, listed.html,
+                                           listed.log, retry=listed.retry)
+                # Otherwise IN_SCOPE falls through to the RAG pipeline below.
 
             result = _run_rag(text)
 
-            # Transient backend failure — not an answer, not an escalation; no rating prompt.
+            # Transient backend failure — not an answer, not an escalation.
             if result.get("status") == "unavailable":
-                span.set_attribute("compliance_request.outcome", "unavailable")
-                sent = self._send_message(chat_id, render_unavailable(), retry=True)
-                if sent:
-                    print("[worker] Unavailable notice sent")
-                return bool(sent)
+                return self._reply(span, meta, chat_id, "unavailable", render_unavailable(),
+                                   "Unavailable notice sent", retry=True)
 
             # Grounding backstop. CLAUDE.md: "Agent must never answer without
             # citing a retrieved chunk." Two ways that was violated before, both
@@ -877,50 +1024,31 @@ class TeamsBot:
             # hiding inside "answered".
             escalation = result.get("escalation", {})
             if not result.get("parse_success", True):
-                span.set_attribute("compliance_request.outcome", "escalated_parse_failure")
-                # A FIXED reason, never result["answer"] or raw_response: the
-                # renderer does not HTML-escape, so model output must not be
-                # interpolated into a message.
-                html = render_escalation(
-                    text,
-                    {"escalation": {"reason": "The answer could not be read in the expected format."}},
-                )
+                outcome = "escalated_parse_failure"
+                # Never result["answer"] or raw_response: the renderer does not
+                # HTML-escape, so model output must not reach a message.
+                html = render_escalation(text)
             elif escalation.get("needed"):
-                span.set_attribute("compliance_request.outcome", "escalated")
-                html = render_escalation(text, result)
-            elif result.get("answer") and result.get("citations"):
-                span.set_attribute("compliance_request.outcome", "answered")
+                outcome = "escalated"
+                html = render_escalation(text)
+            elif result.get("citations"):
+                outcome = "answered"
                 html = render_answer(result)
-            elif result.get("answer"):
-                span.set_attribute("compliance_request.outcome", "escalated_ungrounded")
-                html = render_escalation(
-                    text,
-                    {"escalation": {"reason": "No policy source could be cited for this question."}},
-                )
             else:
-                span.set_attribute("compliance_request.outcome", "error")
-                html = render_error(text, "No answer returned from the pipeline.")
+                # Parsed, not escalated, nothing cited. The model's own `answer` text
+                # is ignored (rag/response.py rebuilds `answer` from the citations), so
+                # an uncited reply is ungrounded whatever else it wrote. Until
+                # 2026-12-09 an empty reply was told apart from this as "error".
+                outcome = "escalated_ungrounded"
+                html = render_escalation(text)
+            span.set_attribute("compliance_request.outcome", outcome)
+            meta["citations"] = len(result.get("citations") or [])
 
-            # Answer and rating prompt as one Graph send, not two: RATING_PROMPT_HTML is
-            # a self-contained <p><i>...</i></p> block and <hr> is Teams-allowed (CLAUDE.md's
-            # rendering gotcha), so they concatenate cleanly. With one worker thread
-            # serialising every question, the second round-trip (~490ms measured) was pure
-            # queue wait for the next question — halving Graph round-trips here removes it.
             # Worth retrying: the pipeline already spent ~16s producing this.
-            sent = self._send_message(chat_id, html + "<hr>" + RATING_PROMPT_HTML, retry=True)
+            sent = self._send_message(chat_id, html, retry=True)
+            _finish_request_span(span, meta, outcome, html, bool(sent))
             if sent:
                 print("[worker] Reply sent")
-                # Arm rating capture only if the combined send succeeded. This is now
-                # structural rather than a second check: the answer and the prompt are
-                # one message, so they always arrive together or not at all — it is no
-                # longer possible for the user to see the answer but not the prompt (or
-                # vice versa) and have their next message silently become a rating.
-                _pending_ratings[chat_id] = {
-                    "question": text,
-                    "answer": result.get("answer", ""),
-                    "citations": result.get("citations", []),
-                    "user": sender_name,
-                }
             return bool(sent)
 
     def _get_my_user_id(self):
@@ -977,6 +1105,24 @@ class TeamsBot:
 
         return True, None
 
+    def _predates_watermark(self, created_datetime):
+        """True when a Graph createdDateTime is more than _PREVIEW_SKIP_MARGIN before last_check.
+
+        A stricter form of the comparison _should_process_message uses to file a
+        message as old_message (created <= last_check). Anything unreadable --
+        missing, malformed, or without a timezone -- is False: the caller then
+        fetches, failing open.
+        """
+        if not isinstance(created_datetime, str) or not created_datetime:
+            return False
+        try:
+            created = datetime.fromisoformat(created_datetime.replace("Z", "+00:00"))
+        except ValueError:
+            return False
+        if created.tzinfo is None:
+            return False
+        return created <= self.last_check - _PREVIEW_SKIP_MARGIN
+
     def _mark_processed(self, message_key):
         """Record a message key as seen.
 
@@ -1003,10 +1149,12 @@ class TeamsBot:
     def _current_poll_interval(now):
         """Poll fast during the working week, slowly otherwise.
 
-        The bot is a business-hours tool; polling every 5s around the clock
-        spends roughly 70% of its Graph budget on hours nobody is asking.
-        `now` must be timezone-aware UTC. The window is configured in UTC
-        (default 07-19, i.e. 09/10-21/22 Kyiv) so it needs no tz database.
+        Both intervals default to 5s (owner, 2026-12-15: offices in Ukraine,
+        Argentina and the US, and a quiet cycle is one Graph call), so by
+        default this returns 5s at any hour; the window matters only when
+        TEAMS_IDLE_POLL_INTERVAL is raised. `now` must be timezone-aware UTC.
+        The window is configured in UTC (default 07-19, i.e. 09/10-21/22 Kyiv)
+        so it needs no tz database.
 
         start/end need not be ordered: start > end (e.g. 22-6) is a window that
         wraps past midnight, not an empty one — treating it as start <= hour < end
@@ -1092,8 +1240,19 @@ class TeamsBot:
             #
             # A missing or malformed preview falls through to the fetch: absence of
             # evidence is not evidence the chat is quiet.
+            #
+            # The id skip alone does not scale: processed_messages evicts oldest
+            # first, so a dormant chat's newest key goes first, the chat is fetched,
+            # its keys re-added and evicted again. Simulated at 600 chats with the
+            # production limit: ~132 Graph calls per quiet check instead of 12
+            # (tests/load, scenario 7). The watermark skip needs no memory: a chat
+            # whose newest message is before last_check holds nothing
+            # _should_process_message would accept (it files those as old_message);
+            # _PREVIEW_SKIP_MARGIN keeps a minute's distance from the watermark.
             preview_id = safe_get_nested(chat, "lastMessagePreview", "id")
             if preview_id and _message_key(chat_id, preview_id) in self.processed_messages:
+                continue
+            if self._predates_watermark(safe_get_nested(chat, "lastMessagePreview", "createdDateTime")):
                 continue
 
             messages, chat_complete = self._get_chat_messages(chat_id)
@@ -1313,7 +1472,7 @@ class TeamsBot:
         """Wait between poll cycles, but wake immediately on shutdown.
 
         MUST stay an Event.wait and never go back to time.sleep(): a SIGTERM
-        arriving during the idle interval (teams_idle_poll_interval, 30s) would then
+        arriving during a long interval (teams_idle_poll_interval raised to 30s) would then
         sit out the whole interval and be SIGKILLed before ever reaching the drain,
         so the handler would be installed and do nothing. Returns True if shutdown
         woke it, False on timeout — same contract as Event.wait.
@@ -1372,11 +1531,7 @@ class TeamsBot:
             lines, self._llm_digest_at_startup = _startup_identity()
             for line in lines:
                 print(line)
-            print(
-                f"Polling every {settings.teams_poll_interval}s "
-                f"({settings.teams_business_hours_start_utc:02d}-{settings.teams_business_hours_end_utc:02d} UTC Mon-Fri), "
-                f"{settings.teams_idle_poll_interval}s otherwise"
-            )
+            print(_polling_summary())
             print("Workers: 1 (single-threaded by design — see _work_q comment)")
             if graceful:
                 print(

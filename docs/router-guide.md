@@ -14,8 +14,8 @@ instant, fixed reply.
 
 Why this matters:
 
-- A "hi" or an off-topic message no longer triggers a slow (~30–60 second) policy lookup.
-- Off-topic messages no longer risk being forwarded to the Compliance team as if they were
+- A "hi" or an off-topic message no longer triggers a slow (~10–30 second) policy lookup.
+- Off-topic messages no longer get a "no policy answers this" reply as if they were
   unanswerable compliance questions.
 - Every decision is **recorded for audit**: the exact message, the kind the bot chose, and how
   confident it was.
@@ -39,7 +39,7 @@ Something an internal company policy could actually answer.
   `Does the company sell my personal data?`
 - **What the bot replies:** it searches the approved policies and answers by pointing to the
   exact policy, section, and clause (quoting the text). If no policy covers the question, it
-  escalates to the Compliance team. *This is the only kind that searches.*
+  says so and suggests rephrasing or contacting the Compliance team. *This is the only kind that searches.*
 
 ### 3. Off-topic (out of scope)
 A real request, but not something company policy covers.
@@ -58,6 +58,23 @@ Gibberish, random characters, or text typed with the wrong keyboard layout.
 
 ---
 
+## Questions about the policies themselves (once switched on)
+
+Some messages ask for the policies, not for a rule: *"Where can I find all company policies?"*,
+*"Which policies can you share?"*, *"what company policies mention communication"*. Until now
+these got "no policy answers this" or a few quoted clauses. When the policy-list feature is
+switched on, the bot answers them directly:
+
+- **"Where are the policies?"** → a link to the page where they are published.
+- **"Which policies do you have?"** → the link, plus every policy the bot knows, grouped by topic.
+- **"Which policies cover X?"** → the link, plus the policies most related to X.
+
+The lists come from the policy documents the bot actually has; the AI never writes a policy
+name. A question about what a policy *says* ("What does the password policy require?") still
+gets the quoted clause, and when unsure the bot answers the way it always has.
+
+---
+
 ## How the bot decides (the rules)
 
 - It uses a quick **AI check** (not keyword matching), so it understands *meaning* — it can tell
@@ -69,7 +86,7 @@ Gibberish, random characters, or text typed with the wrong keyboard layout.
 - **If the AI check itself fails** (for any technical reason), the bot also defaults to searching.
   It never silently refuses a question.
 - It treats **each message on its own** — it does not remember earlier messages, which is why the
-  welcome asks you to put your whole question in one message.
+  reply to every question asks you to put your whole question in one message.
 - It only ever answers from **approved policy text**. It quotes policy; it does not give a
   personal opinion or interpretation. Judgment calls go to the Compliance team.
 
@@ -103,7 +120,8 @@ These outages are also recorded, so the team can see exactly when a backend was 
 | You send… | Bot does… |
 |---|---|
 | a greeting | shows the welcome — no search |
-| a real policy question | searches and quotes the policy (or escalates if none applies) |
+| a real policy question | searches and quotes the policy (or says no policy answers it) |
+| a request for the policies themselves | once switched on: the link and the policy names, built from the documents |
 | an off-topic message | replies "I only answer company-policy questions" — no search |
 | unreadable text | asks you to retype — no search |
 | anything, while a backend is down | retries, then "temporarily unavailable — try again" |

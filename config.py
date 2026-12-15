@@ -10,6 +10,13 @@ from pydantic_settings import BaseSettings
 
 logger = logging.getLogger(__name__)
 
+# "Which policies cover X?" lists ship off (owner, 2026-12-10). The merge replay caught
+# ordinary subject questions as topic asks, and no prompt wording fixed that without
+# moving another boundary. A topic catch gets the normal answer; the prompt keeps the
+# kind so those asks land there, not in "all". A code switch, not a setting: turning it
+# on is its own change, gated by scripts/replay_list_check.py (policy-list design doc).
+POLICY_LIST_TOPICS = False
+
 
 class Settings(BaseSettings):
     # Build identity. Set by the image (Dockerfile ARG/ENV GIT_COMMIT, passed in
@@ -56,6 +63,11 @@ class Settings(BaseSettings):
     # crash-avoidance value, not a performance knob: do not raise it without
     # re-measuring against that spec.
     ollama_num_ctx: int = 4096
+    # Cap on reply tokens (Ollama num_predict). The prompt and the reply share
+    # num_ctx, so the largest prompt plus this must fit inside it --
+    # rag.agent.request_budget_ok, checked in the startup banner. 1024 cut off 4
+    # broad answers in November (plan docs/superpowers/plans/2026-12-04-cut-off-and-tracing.md).
+    ollama_num_predict: int = 1024
 
     # LLM backend
     llm_backend: str = "ollama"  # "ollama" or "openai-compatible"
@@ -227,6 +239,29 @@ class Settings(BaseSettings):
     router_llm_model: str = ""            # classifier model override; empty -> main LLM
     router_confidence_floor: float = 0.6  # below this -> safe default IN_SCOPE
 
+    # Policy-list questions (docs/superpowers/specs/2026-12-09-policy-list-design.md):
+    # a second check after the router, on in_scope messages only.
+    policy_list_mode: Literal["off", "watch", "on"] = "off"
+    policy_list_confidence_floor: float = 0.8  # below this -> none, the normal answer
+    policies_page_url: str = ""                # the link in list replies; blank -> no link line
+    policy_list_topic_min_score: float = 0.2   # a topic list's own rerank floor, not RERANKER_MIN_SCORE
+
+    @property
+    def policy_list_runs(self) -> bool:
+        """Whether the policy-list check runs at all.
+
+        It needs the router's `in_scope` decision, so ROUTER_ENABLED=false turns
+        it off too, whatever POLICY_LIST_MODE says. Defined here because
+        `_INERT_WHEN` below and channels/teams/bot.py ask the same question.
+        """
+        return self.router_enabled and self.policy_list_mode != "off"
+
+    @property
+    def policy_list_topics(self) -> bool:
+        """Whether a topic catch gets a topic list: POLICY_LIST_TOPICS above, read
+        on every call so a test can turn it on."""
+        return POLICY_LIST_TOPICS
+
     # Chunking
     chunk_min_tokens: int = 50
     chunk_max_tokens: int = 400
@@ -237,7 +272,10 @@ class Settings(BaseSettings):
     teams_client_secret: SecretStr = SecretStr("")
     teams_refresh_token: SecretStr = SecretStr("")
     teams_poll_interval: int = 5
-    teams_idle_poll_interval: int = 30        # outside business hours / weekends
+    # Outside business hours / weekends. Same as teams_poll_interval since 2026-12-15
+    # (offices in Ukraine, Argentina and the US; a quiet cycle is one Graph call), so
+    # the window below only matters if .env raises this.
+    teams_idle_poll_interval: int = 5
     teams_business_hours_start_utc: int = 7   # fast polling from this UTC hour (inclusive), Mon-Fri...
     teams_business_hours_end_utc: int = 19    # ...until this UTC hour (exclusive)
     teams_messages_page_size: int = 5         # $top on the per-chat message fetch (Graph default: 20)
@@ -422,6 +460,41 @@ _INERT_WHEN: tuple[tuple[str, Callable[["Settings"], bool], str], ...] = (
         "RERANKER_DOC_HEADER",
         lambda s: not s.reranker_enabled,
         "it changes what the reranker scores, and RERANKER_ENABLED is off.",
+    ),
+    (
+        "POLICY_LIST_MODE",
+        lambda s: not s.router_enabled,
+        "the list check runs only on messages the router classified, and "
+        "ROUTER_ENABLED is off.",
+    ),
+    (
+        "POLICY_LIST_CONFIDENCE_FLOOR",
+        lambda s: not s.policy_list_runs,
+        "it is the list check's confidence floor, and the list check does not "
+        "run (POLICY_LIST_MODE is off, or ROUTER_ENABLED is off).",
+    ),
+    (
+        "POLICIES_PAGE_URL",
+        lambda s: not s.policy_list_runs,
+        "it is the link in policy-list replies, and the list check does not "
+        "run (POLICY_LIST_MODE is off, or ROUTER_ENABLED is off).",
+    ),
+    (
+        "POLICY_LIST_TOPIC_MIN_SCORE",
+        lambda s: not s.policy_list_topics or not s.policy_list_runs or not s.reranker_enabled,
+        "it is the lowest rerank score a topic list keeps, and topic lists are "
+        "off (they ship off: config.POLICY_LIST_TOPICS), the list check does not "
+        "run (POLICY_LIST_MODE is off, or ROUTER_ENABLED is off), or "
+        "RERANKER_ENABLED is off, so there are no scores.",
+    ),
+    (
+        # Not a setting: listed because this is the one check the container can hear,
+        # so an .env line trying to turn topic lists on is named rather than ignored.
+        "POLICY_LIST_TOPICS",
+        lambda s: True,
+        "it is a code constant in config.py, not a setting, so .env cannot turn "
+        "topic lists on. They ship off; turning them on is a code change, gated "
+        "by scripts/replay_list_check.py.",
     ),
 )
 

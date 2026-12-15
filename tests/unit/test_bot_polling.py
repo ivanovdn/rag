@@ -98,6 +98,39 @@ def test_wrapped_window_is_fast_just_after_midnight(monkeypatch, pbot):
     assert pbot._current_poll_interval(datetime(2026, 9, 15, 2, 0, tzinfo=timezone.utc)) == 3
 
 
+def _use_code_defaults(monkeypatch):
+    """bot.settings can carry a local .env; these tests pin the code's own defaults."""
+    fields = bot.settings.__class__.model_fields
+    for name in ("teams_poll_interval", "teams_idle_poll_interval",
+                 "teams_business_hours_start_utc", "teams_business_hours_end_utc"):
+        monkeypatch.setattr(bot.settings, name, fields[name].default)
+
+
+@pytest.mark.parametrize("when", [
+    datetime(2026, 12, 15, 11, 0, tzinfo=timezone.utc),  # Tuesday midday
+    datetime(2026, 12, 15, 23, 30, tzinfo=timezone.utc),  # Tuesday, Nashville afternoon
+    datetime(2026, 12, 19, 3, 0, tzinfo=timezone.utc),   # Saturday night
+])
+def test_default_polling_is_5s_around_the_clock(monkeypatch, pbot, when):
+    """Offices in Ukraine, Argentina and the US, and a quiet cycle is one Graph call
+    (owner, 2026-12-15). The off-hours interval stays a setting to raise in .env."""
+    _use_code_defaults(monkeypatch)
+    assert pbot._current_poll_interval(when) == 5
+
+
+def test_startup_line_says_around_the_clock_when_both_intervals_match(monkeypatch):
+    _use_code_defaults(monkeypatch)
+    assert bot._polling_summary() == "Polling every 5s, around the clock"
+
+
+def test_startup_line_names_the_window_when_off_hours_are_slower(monkeypatch):
+    monkeypatch.setattr(bot.settings, "teams_poll_interval", 3)
+    monkeypatch.setattr(bot.settings, "teams_idle_poll_interval", 17)
+    monkeypatch.setattr(bot.settings, "teams_business_hours_start_utc", 9)
+    monkeypatch.setattr(bot.settings, "teams_business_hours_end_utc", 18)
+    assert bot._polling_summary() == "Polling every 3s (09-18 UTC Mon-Fri), 17s otherwise"
+
+
 # --- Per-chat message fetch: $top cap ------------------------------------------
 
 def test_messages_are_requested_with_a_page_cap(monkeypatch, pbot):
@@ -704,7 +737,9 @@ def test_eviction_still_runs_on_a_normal_synced_cycle(monkeypatch, pbot):
 # fetches per cycle were asking dormant chats whether anything had changed.
 
 
-def _chat_with_preview(chat_id, preview_id, created="2026-10-07T08:41:51.784Z"):
+def _chat_with_preview(chat_id, preview_id, created="2099-01-01T00:00:00.000Z"):
+    # Default far in the future: these tests pin the processed-id skip, so the
+    # watermark skip below (newest message older than last_check) must not fire.
     return {
         "id": chat_id,
         "lastMessagePreview": {
@@ -827,6 +862,112 @@ def test_a_chat_without_a_preview_is_fetched_rather_than_assumed_quiet(monkeypat
     fetched = [u for u in urls if "/messages" in u]
     assert any("chatA" in u for u in fetched), urls
     assert any("chatB" in u for u in fetched), urls
+
+
+# --- skip chats whose newest message predates the watermark -----------------------
+#
+# The processed-id skip alone does not scale: processed_messages evicts its oldest
+# keys, so a dormant chat's newest key is evicted first, the chat is fetched
+# again, its keys are re-added and evicted again. Simulated 2026-12-15 at 600
+# chats with the production limit (1000): ~132 Graph calls a quiet check instead
+# of 12. The watermark skip needs no memory: _should_process_message files every
+# message at or before last_check as old_message, and the preview is the chat's
+# newest message, so such a chat can hold nothing to answer. The skip keeps a
+# 60-second margin from the watermark (_PREVIEW_SKIP_MARGIN).
+
+
+def _iso(dt):
+    return dt.isoformat().replace("+00:00", "Z")
+
+
+def _list_then_record(urls, chats):
+    def fake_api(url, method="GET", json_data=None, retry=False):
+        urls.append(url)
+        if "/messages" not in url:
+            return {"value": chats}
+        return {"value": []}
+    return fake_api
+
+
+def test_a_chat_whose_newest_message_predates_the_watermark_is_not_fetched(monkeypatch, pbot):
+    monkeypatch.setattr(pbot, "_get_my_user_id", lambda: "me")
+    pbot.processed_messages = {}  # evicted: the id skip cannot fire
+    created = _iso(pbot.last_check - timedelta(seconds=61))
+    urls = []
+    monkeypatch.setattr(pbot, "_api_request",
+                        _list_then_record(urls, [_chat_with_preview("chatA", "m1", created)]))
+    pbot.process_new_messages()
+    assert not any("/messages" in u for u in urls), f"fetched anyway: {urls}"
+
+
+@pytest.mark.parametrize("seconds_before", [59, 0])
+def test_a_chat_whose_newest_message_is_within_a_minute_of_the_watermark_is_fetched(
+        monkeypatch, pbot, seconds_before):
+    """The margin: near the watermark a rounded or skewed preview time could hide a
+    new message, so only the id skip may pass over these."""
+    monkeypatch.setattr(pbot, "_get_my_user_id", lambda: "me")
+    pbot.processed_messages = {}
+    created = _iso(pbot.last_check - timedelta(seconds=seconds_before))
+    urls = []
+    monkeypatch.setattr(pbot, "_api_request",
+                        _list_then_record(urls, [_chat_with_preview("chatA", "m1", created)]))
+    pbot.process_new_messages()
+    assert any("chatA" in u and "/messages" in u for u in urls), urls
+
+
+def test_a_chat_whose_newest_message_is_after_the_watermark_is_fetched(monkeypatch, pbot):
+    """The non-regression half: one millisecond past the watermark can be a question."""
+    monkeypatch.setattr(pbot, "_get_my_user_id", lambda: "me")
+    pbot.processed_messages = {}
+    created = _iso(pbot.last_check + timedelta(milliseconds=1))
+    urls = []
+    monkeypatch.setattr(pbot, "_api_request",
+                        _list_then_record(urls, [_chat_with_preview("chatA", "m1", created)]))
+    pbot.process_new_messages()
+    assert any("chatA" in u and "/messages" in u for u in urls), urls
+
+
+@pytest.mark.parametrize("created", [None, "", "not-a-date", "2020-01-01T00:00:00"])  # last: no timezone
+def test_a_preview_without_a_readable_time_is_fetched(monkeypatch, pbot, created):
+    """Fail open, like a missing preview: an unreadable time is not evidence of quiet."""
+    monkeypatch.setattr(pbot, "_get_my_user_id", lambda: "me")
+    pbot.processed_messages = {}
+    chat = _chat_with_preview("chatA", "m1")
+    chat["lastMessagePreview"]["createdDateTime"] = created
+    urls = []
+    monkeypatch.setattr(pbot, "_api_request", _list_then_record(urls, [chat]))
+    pbot.process_new_messages()
+    assert any("chatA" in u and "/messages" in u for u in urls), urls
+
+
+def test_a_watermark_skip_lets_the_watermark_advance(monkeypatch, pbot):
+    """Like the id skip, a watermark skip is evidence of quiet, not a failed read."""
+    monkeypatch.setattr(pbot, "_get_my_user_id", lambda: "me")
+    monkeypatch.setattr(pbot, "_send_message", lambda *a, **k: True)
+    pbot.processed_messages = {}
+    original_last_check = pbot.last_check
+    future = _iso(datetime.now(timezone.utc) + timedelta(minutes=1))
+    urls = []
+
+    def fake_api(url, method="GET", json_data=None, retry=False):
+        urls.append(url)
+        if "/messages" not in url:
+            return {"value": [
+                _chat_with_preview("quiet", "m1", _iso(original_last_check - timedelta(hours=1))),
+                _chat_with_preview("busy", "new", future),
+            ]}
+        if "busy" in url:
+            return {"value": [{
+                "id": "new", "messageType": "message",
+                "from": {"user": {"id": "someone"}},
+                "createdDateTime": future, "body": {"content": "a real question"},
+            }]}
+        return {"value": []}
+
+    monkeypatch.setattr(pbot, "_api_request", fake_api)
+    pbot.process_new_messages()
+    assert not any("quiet" in u and "/messages" in u for u in urls), f"quiet was fetched: {urls}"
+    assert pbot.last_check > original_last_check, "a skipped chat held the watermark"
 
 
 def test_skipping_a_chat_is_not_treated_as_an_incomplete_fetch(monkeypatch, pbot):

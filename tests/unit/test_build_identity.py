@@ -203,3 +203,19 @@ def test_compose_passes_the_commit_through():
     src = Path("docker-compose-remote.yml").read_text(encoding="utf-8")
 
     assert "GIT_COMMIT: ${GIT_COMMIT:-unknown}" in src
+
+
+def test_the_banner_warns_when_the_reply_cap_does_not_fit_the_window(ollama, tags, monkeypatch):
+    monkeypatch.setattr(bot.settings, "ollama_num_ctx", 4096)
+    monkeypatch.setattr(bot.settings, "ollama_num_predict", 4000)
+
+    lines = bot._identity_lines()
+
+    assert any(line.startswith("WARNING: OLLAMA_NUM_PREDICT=4000") for line in lines), lines
+
+
+def test_the_banner_is_quiet_about_a_budget_that_fits(ollama, tags, monkeypatch):
+    monkeypatch.setattr(bot.settings, "ollama_num_ctx", 4096)
+    monkeypatch.setattr(bot.settings, "ollama_num_predict", 1900)
+
+    assert not any("OLLAMA_NUM_PREDICT" in line for line in bot._identity_lines())

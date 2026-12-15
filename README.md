@@ -1,6 +1,6 @@
 # Compliance Q&A Bot
 
-An internal **Microsoft Teams bot** that answers employee compliance questions strictly from approved policy documents. If no policy applies, it escalates to the Compliance team with full context.
+An internal **Microsoft Teams bot** that answers employee compliance questions strictly from approved policy documents. If no policy applies, it says so and points the user to the appropriate team (nothing is forwarded yet).
 
 Everything runs on **self-hosted models** — no cloud APIs, no data leaves your infrastructure.
 
@@ -14,7 +14,7 @@ Employees send 1:1 Teams messages like:
 > *"What happens if I move to another country without informing HR?"*
 > *"A journalist contacted me asking about an incident — can I respond?"*
 
-The bot returns the **exact policy text** that answers the question, with **document name, section, and clause number** cited verbatim. After each answer, users rate quality (`-1` / `0` / `1` / `2`), and feedback is persisted.
+The bot returns the **exact policy text** that answers the question, with **document name, section, and clause number** cited verbatim.
 
 Answers are **grounded** — the bot quotes policy text directly, never paraphrases, never invents rules. If retrieval finds nothing relevant, the bot escalates instead of guessing.
 
@@ -25,7 +25,7 @@ Answers are **grounded** — the bot quotes policy text directly, never paraphra
 ```
 Teams 1:1 message
        │
-       ▼  poll Microsoft Graph (5s business hours, 30s otherwise)
+       ▼  poll Microsoft Graph (every 5s)
 ┌─────────────────────────────────────────────────────────┐
 │  Teams bot (channels/teams/)                            │
 │                                                         │
@@ -39,8 +39,7 @@ Teams 1:1 message
 │   │  5. structured JSON: answer + citations[]      │    │
 │   └────────────────────────────────────────────────┘    │
 │                                                         │
-│   render HTML → send reply → ask for rating             │
-│   user rates → save (JSONL + SQLite)                    │
+│   render HTML → send reply                              │
 └─────────────────────────────────────────────────────────┘
 ```
 
@@ -51,12 +50,6 @@ Teams 1:1 message
 - Quote text is verbatim from policy documents
 - If retrieval returns `NO_RELEVANT_POLICY_FOUND` → escalation, not a guessed answer
 - `temperature=0.0` everywhere — deterministic outputs
-
-### Feedback loop
-
-After each answer the bot asks: *"Was this helpful? Reply -1 (should have been escalated), 0 (wrong), 1 (partially), or 2 (correct)"*
-
-Detection is strict — only `"-1"`, `"0"`, `"1"`, `"2"` exactly. Anything else (typos, sentences) is treated as a new question. Ratings go to both JSONL (append-only) and SQLite (indexed by rating + timestamp).
 
 ---
 
@@ -73,7 +66,6 @@ Detection is strict — only `"-1"`, `"0"`, `"1"`, `"2"` exactly. Anything else 
 | Document parsing | `python-docx` + custom `NumberingResolver` | Resolves Word auto-numbering across multiple `numId` groups |
 | Observability | Arize Phoenix | Traces every LLM / tool / retrieval / rerank call |
 | Channels | Microsoft Teams (Graph API polling) | Direct Python import — no HTTP layer between bot and pipeline |
-| Feedback | JSONL + SQLite | -1 / 0 / 1 / 2 ratings, indexed |
 | Deployment | Docker Compose | Local: Qdrant + Phoenix. Remote: bot + Phoenix, models on a separate host |
 
 ### Document ingestion

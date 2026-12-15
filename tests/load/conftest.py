@@ -63,7 +63,6 @@ def build_sim(monkeypatch, tmp_path):
     # Small on purpose: eviction must actually fire during a run of this length,
     # so the eviction/watermark interaction is exercised rather than assumed.
     monkeypatch.setattr(bot.settings, "teams_max_processed_messages", 200)
-    bot._pending_ratings.clear()
 
     def _build(graph=None, clock=None, *, n_chats=30, seed=20260916,
                start_worker=True, rag_calls=None, errors=None,

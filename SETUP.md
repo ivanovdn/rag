@@ -231,74 +231,19 @@ This same command is also the **recovery** procedure if `channels/teams/data/ref
 PYTHONPATH=. python scripts/start_teams_bot.py
 ```
 
-Send a message in Teams to the bot user. The bot replies with the answer + a rating prompt (`-1`, `0`, `1`, `2`).
+Send a message in Teams to the bot user. The bot acknowledges it, then replies with the answer.
 
-### Rating values
+### Ratings collected before 2026-12-09
 
-- **-1** — bot answered, but should have been escalated
-- **0** — wrong
-- **1** — partially correct
-- **2** — correct
-
-Detection rule: `message.strip()` must equal exactly `"-1"`, `"0"`, `"1"`, or `"2"`. Anything else (sentences, typos, Cyrillic) is treated as a new question.
-
-### Feedback storage
-
-Each rating saves to BOTH:
-- `channels/teams/data/feedback.jsonl` (append-only, easy to load with pandas)
-- `channels/teams/data/feedback.db` (SQLite with indexes on `rating`, `timestamp`)
-
-Both gitignored.
-
-### Inspecting feedback
-
-#### Local (running bot via `python scripts/start_teams_bot.py`)
-
-Files are directly in `channels/teams/data/`:
+Until 2026-12-09 the bot asked users to rate each answer: `-1` should have been escalated, `0` wrong, `1` partially, `2` correct. The ratings were removed then. The rows collected stay in `channels/teams/data/feedback.jsonl` and `feedback.db`, gitignored. They contain employee display names, so keep them out of docs and tickets. Nothing writes to them any more. Count by rating:
 
 ```bash
-# Tail the JSONL
-tail -f channels/teams/data/feedback.jsonl
-
-# Pretty-print
-cat channels/teams/data/feedback.jsonl | jq .
-
-# Query SQLite — count by rating
 sqlite3 channels/teams/data/feedback.db "SELECT rating, COUNT(*) FROM feedback GROUP BY rating;"
-
-# Recent entries
-sqlite3 -header -column channels/teams/data/feedback.db \
-  "SELECT id, rating, user, substr(question, 1, 50) AS q, timestamp FROM feedback ORDER BY timestamp DESC LIMIT 10;"
-
-# Bad ratings only (for review)
-sqlite3 channels/teams/data/feedback.db \
-  "SELECT timestamp, rating, question, answer FROM feedback WHERE rating <= 0;"
 ```
 
-Or via Python:
+### Data folder
 
-```bash
-python -c "
-from channels.teams.feedback import load_feedback_db
-import json
-for r in load_feedback_db()[:10]:
-    print(json.dumps({'rating': r['rating'], 'user': r['user'], 'q': r['question'][:60]}))
-"
-```
-
-#### Docker (with bind mount)
-
-`docker-compose-remote.yml` mounts `./channels/teams/data` as a **bind mount** — feedback files appear directly on the host in the project folder. Same commands above work, plus:
-
-```bash
-# Tail logs while file updates live in the IDE
-tail -f channels/teams/data/feedback.jsonl
-
-# Or exec into the container if needed
-docker compose -f docker-compose-remote.yml exec bot \
-  sqlite3 channels/teams/data/feedback.db \
-  "SELECT rating, COUNT(*) FROM feedback GROUP BY rating;"
-```
+`docker-compose-remote.yml` mounts `./channels/teams/data` as a **bind mount**. The refresh token, the bot state and the old feedback files appear directly on the host in the project folder.
 
 #### Migrating from named volume to bind mount
 
@@ -504,6 +449,47 @@ Traces land under **Datasets & Experiments → the dataset → the experiment �
 row's trace link**, never on the Projects page: Phoenix files task spans under
 its own per-experiment project. See the gotcha table in `CLAUDE.md`.
 
+### Policy-list replay (design 2026-12-09)
+
+The list check (`POLICY_LIST_MODE`) is invisible to experiments, because eval never runs the
+router. Its gate is `scripts/replay_list_check.py`, which runs the branch's check on:
+- every message the router sent to search;
+- the 92 eval questions;
+- its own synthetic phrasings.
+
+It prints what each catch would get. Topic lists ship off (`config.POLICY_LIST_TOPICS`), so a
+topic verdict shows as a near miss and rule 4 counts only `where` and `all` asks; once they are
+on, topic catches run the real search and show each listed policy's rerank score. Under each
+source it also lists:
+- **near misses:** messages the model gave a list kind that still get the normal answer, marked
+  "under the floor" (a floor problem, not a prompt problem), "topic lists off" or "blank topic";
+- **failed checks:** no verdict at all (a timeout or unparseable output, after one retry).
+  Rules 1–4 count only when the line `failed checks in all: 0` appears; otherwise run step 2
+  again. If the same message fails again, its error decides: a timeout points at the host (run
+  again later); unparseable output is a prompt problem, handled like a failed rule.
+
+It reads the whole classification history (`--limit N` caps it and says so). It's read-only and
+never writes the messages anywhere. The pass rules
+are in the design doc (`docs/superpowers/specs/2026-12-09-policy-list-design.md`, "Shipping"):
+rules 1–4 gate the merge (step 2), and once topic lists are on, rule 5 gates switching on
+(step 4), where `POLICY_LIST_TOPIC_MIN_SCORE` is tuned from the printed scores.
+
+```bash
+cd ~/rag
+LIST="-v /home/sa.ivanov/rag-eval/config.py:/app/config.py \
+      -v /home/sa.ivanov/rag-eval/rag:/app/rag \
+      -v /home/sa.ivanov/rag-eval/scripts:/app/scripts"
+
+# 1. Assert the branch's code is mounted: prints the list-check prompt hash.
+docker compose -f docker-compose-remote.yml run --rm $LIST --entrypoint python bot \
+  -c "from rag.run_identity import list_check_prompt_sha12; print(list_check_prompt_sha12())"
+
+# 2. Replay.
+docker compose -f docker-compose-remote.yml run --rm $LIST \
+  -e QDRANT_COLLECTION=compliance_policies_v2 -e BM25_ENABLED=true \
+  --entrypoint python bot scripts/replay_list_check.py
+```
+
 ---
 
 ## Remote Stack (Spark @ 172.20.0.22)
@@ -564,7 +550,7 @@ The compose file runs:
 - **phoenix** container — observability, healthchecked
 
 Volumes:
-- **`./channels/teams/data` → `/app/channels/teams/data`** (bind mount — feedback DB, refresh token, bot state appear directly in the project folder so you can read them in your IDE)
+- **`./channels/teams/data` → `/app/channels/teams/data`** (bind mount — refresh token, bot state and the pre-2026-12-09 feedback files appear directly in the project folder so you can read them in your IDE)
 - `phoenix_data` (named) → `/data` (traces)
 
 `.env` is mounted via `env_file:`. Phoenix endpoint is overridden to `http://phoenix:6006/v1/traces` inside the compose network.
@@ -826,6 +812,15 @@ PYTHONPATH=. python scripts/parse_coverage.py
 The `corpus` tests require the gitignored `policies/*.docx` and **auto-skip**
 when they're absent (e.g. on CI or a fresh checkout).
 
+The `live_llm` tests (`tests/live/`) send real messages to the router model and
+are **opt-in**: without `LIVE_LLM=1` they skip without any network call, whatever
+`-m` you pass. They call whatever LLM `.env` points at — with
+`USE_REMOTE_OLLAMA=true` that is the shared Spark host, so run them only on purpose:
+
+```bash
+LIVE_LLM=1 PYTHONPATH=. pytest -m live_llm
+```
+
 ### Manual: transient-infra resilience
 
 Confirm a down backend yields a clean "unavailable" notice (not an escalation,
@@ -865,7 +860,7 @@ With Phoenix running, the event appears as an `infra_unavailable` span
 - Hybrid search + reranker (`/v1/rerank`, supports llama-server and vLLM with model-specific templates)
 - Dual LLM backend (Ollama + OpenAI-compatible)
 - Agentic RAG (LlamaIndex AgentWorkflow + structured `ComplianceAnswer` JSON with `source_number`)
-- Microsoft Teams bot with feedback loop (-1, 0, 1, 2 ratings → JSONL + SQLite)
+- Microsoft Teams bot
 - Phoenix observability with infra metadata in experiments
 - Eval system with `match_mode='any'` for multi-citation
 - Remote stack support (Spark)

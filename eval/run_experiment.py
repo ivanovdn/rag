@@ -495,7 +495,7 @@ def main():
 
     search_type = "hybrid_rrf" if settings.bm25_enabled else "vector_only"
     infra = "remote" if settings.use_remote_ollama else "local"
-    from rag.run_identity import reranker_identity, rewrite_identity
+    from rag.run_identity import llm_options_identity, reranker_identity, rewrite_identity
 
     print(f"  Rerank prompt: {reranker_identity()['reranker_prompt_sha12'] or 'n/a'}")
 
@@ -508,6 +508,7 @@ def main():
         # Applies to every tier: tier1 now retrieves through search_policies,
         # which is where the rewrite runs.
         **rewrite_identity(),
+        **llm_options_identity(),
         **_mirror_rewrite_prompt_to_registry(client),
         # The reranker prompt as sent (instruction + backend wrapper). The
         # instruction lives in .env, so without this two runs that differ only

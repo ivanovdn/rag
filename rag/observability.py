@@ -18,6 +18,7 @@ What we trace manually (via custom spans):
 """
 
 import logging
+from collections.abc import Sequence
 
 from config import settings
 
@@ -132,6 +133,52 @@ def record_classification(category: str, confidence: float, fallback: bool, mess
         span.set_attribute("router_confidence", confidence)
         span.set_attribute("router_fallback", fallback)
         span.set_attribute("router_message", message)
+
+
+def record_list_check(
+    *,
+    kind: str,
+    model_kind: str,
+    confidence: float,
+    fallback: bool,
+    topic: str,
+    mode: str,
+    policies: Sequence[str],
+    outcome: str,
+    served: bool,
+    message: str,
+    error: str = "",
+) -> None:
+    """Emit a Phoenix span for the policy-list check (spec 2026-12-09).
+
+    kind: the resolved ListKind value acted on ("none" | "where" | "all" | "topic").
+    model_kind: the kind the model gave. It differs from `kind` when a confidence under
+                the floor, a topic while topic lists are off (they ship off:
+                config.POLICY_LIST_TOPICS), or a blank topic turned it into none. Under
+                the floor is a floor problem; a topic verdict on an ordinary question is
+                a prompt problem, the one that kept topic lists off.
+    fallback: True when the safe default (NONE) overrode the model, or the check failed.
+    policies: the names the reply listed -- or, in watch mode, would have listed.
+    outcome: the reply's outcome, "" when nothing would be sent; served says whether
+             it was. error: why the check failed (a timeout, unparseable output) or
+             why building the reply failed; "" when neither did.
+    message: the user's message in full, as record_classification records it (audit).
+    The watch week reads these spans: every message caught, and what it would have got.
+    """
+    tracer = get_tracer()
+    with tracer.start_as_current_span("list_check") as span:
+        span.set_attribute("list_check.kind", kind)
+        span.set_attribute("list_check.model_kind", model_kind)
+        span.set_attribute("list_check.confidence", confidence)
+        span.set_attribute("list_check.fallback", fallback)
+        span.set_attribute("list_check.topic", topic)
+        span.set_attribute("list_check.mode", mode)
+        span.set_attribute("list_check.policies", list(policies))
+        span.set_attribute("list_check.policy_count", len(policies))
+        span.set_attribute("list_check.outcome", outcome)
+        span.set_attribute("list_check.served", served)
+        span.set_attribute("list_check.error", error)
+        span.set_attribute("list_check.message", message)
 
 
 def record_floor_rejection(top_score: float, threshold: float) -> None:

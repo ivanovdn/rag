@@ -137,11 +137,17 @@ class FakeGraph:
     on both the chat list and per-chat messages, newest-first message ordering,
     and POSTed sends appended to the chat (so the bot's own acks and replies come
     back on the next fetch and must be filtered as self_messages).
+
+    ``previews=True`` adds what $expand=lastMessagePreview and $orderby give the
+    real chat list: each chat carries its newest message's id and createdDateTime,
+    and the list runs newest activity first. Off by default so the older scenarios
+    keep fetching every chat, which is what they were written to exercise.
     """
 
     def __init__(self, clock, *, n_chats, chats_per_page=12, seed=20260916,
-                 call_ceiling=200_000):
+                 call_ceiling=200_000, previews=False):
         self.clock = clock
+        self.previews = previews
         self.chat_ids = [f"chat{i:02d}" for i in range(n_chats)]
         self.messages = {cid: [] for cid in self.chat_ids}  # oldest-first
         self.chats_per_page = chats_per_page
@@ -251,13 +257,30 @@ class FakeGraph:
         skip_match = _SKIP_RE.search(url)
         offset = int(skip_match.group(1)) if skip_match else 0
 
-        window = self.chat_ids[offset:offset + page]
-        data = {"value": [{"id": cid} for cid in window]}
+        with self._lock:
+            order = self.chat_ids
+            if self.previews:
+                order = sorted(self.chat_ids, reverse=True, key=lambda c: (
+                    self.messages[c][-1]["createdDateTime"] if self.messages[c] else ""))
+            window = order[offset:offset + page]
+            data = {"value": [self._chat_entry(cid) for cid in window]}
         if offset + page < len(self.chat_ids):
             data["@odata.nextLink"] = (
                 f"{bot.GRAPH_API}/me/chats?$top={top}&$skiptoken={offset + page}"
             )
         return data
+
+    def _chat_entry(self, chat_id):
+        entry = {"id": chat_id}
+        if self.previews and self.messages[chat_id]:
+            newest = self.messages[chat_id][-1]
+            entry["lastMessagePreview"] = {
+                "id": newest["id"],
+                "createdDateTime": newest["createdDateTime"],
+                "messageType": newest["messageType"],
+                "from": newest["from"],
+            }
+        return entry
 
     def _get_messages(self, url):
         match = _CHAT_ID_RE.search(url)

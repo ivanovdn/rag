@@ -10,6 +10,7 @@ import pytest
 import channels.teams.bot as bot
 import rag.search_first as sf
 import rag.tools.search_policies as sp
+from rag.response import parse_agent_response
 
 
 @pytest.fixture
@@ -120,6 +121,25 @@ def test_the_sources_reach_the_agent(monkeypatch):
     assert "[Source 1] AUP" in seen["msg"]
 
 
+def test_a_list_item_quote_comes_back_with_its_lead_in(monkeypatch):
+    text = ("4.5. Staff: Staff are required to:\nfollow this Policy in daily work;\n"
+            "be aware of and report incidents in their area;")
+    sources = sp.format_sources([{"doc_title": "P", "section": "Roles", "clause_number": "4.5",
+                                  "clause": "Staff", "text": text}])
+    monkeypatch.setattr(sf, "prefetch", lambda q: sf.PrefetchResult("ok", sources))
+    reply = ('{"answer": "a", "citations": [{"source_number": 1, "doc_title": "P", "section": "Roles", '
+             '"clause": "Staff", "clause_number": "4.5", "quote": "be aware of and report incidents in their area;"}], '
+             '"escalation": {"needed": false, "reason": ""}}')
+
+    class _Agent:
+        async def run(self, user_msg):
+            return reply
+
+    monkeypatch.setattr("rag.agent.build_agent", lambda: _Agent())
+    result = bot._run_rag("How do I report incidents?")
+    assert result["citations"][0]["lead_in"] == "Staff are required to: …"
+
+
 # --- the grounding backstop -------------------------------------------------
 #
 # CLAUDE.md: "Agent must never answer without citing a retrieved chunk."
@@ -153,6 +173,9 @@ def _sent(monkeypatch, tmp_path, result):
 
         def set_attribute(self, k, v):
             self.attrs[k] = v
+
+        def set_status(self, status):
+            self.status = status
 
     span = _Span()
 
@@ -215,3 +238,80 @@ def test_a_cited_answer_is_still_answered(monkeypatch, tmp_path):
     })
 
     assert outcome == "answered"
+
+
+def test_a_failing_lead_in_step_never_costs_the_answer(monkeypatch):
+    """The lead-in is cosmetic: any exception in it must fall back to the parsed answer."""
+    monkeypatch.setattr(sf, "prefetch", lambda q: sf.PrefetchResult("ok", "=== RETRIEVED POLICY SOURCES ===\n\n[Source 1] P"))
+    reply = ('{"answer": "a", "citations": [{"source_number": 1, "doc_title": "P", "quote": "some quoted text here"}], '
+             '"escalation": {"needed": false, "reason": ""}}')
+
+    class _Agent:
+        async def run(self, user_msg):
+            return reply
+
+    def _boom(result, sources):
+        raise RuntimeError("lead-in bug")
+
+    monkeypatch.setattr("rag.agent.build_agent", lambda: _Agent())
+    monkeypatch.setattr(bot, "add_lead_ins", _boom)
+    result = bot._run_rag("q")
+    assert result["citations"][0]["quote"] == "some quoted text here"
+
+
+def test_a_cited_reply_is_answered_whatever_its_answer_text(monkeypatch, tmp_path):
+    """Grounding is the citations. A reply is answered because it cites, not
+    because some text field is non-empty."""
+    _, outcome = _sent(monkeypatch, tmp_path, {
+        "answer": "",
+        "citations": [{"doc_title": "AUP", "section": "Use", "clause": "", "clause_number": "4.7", "quote": "q"}],
+        "escalation": {"needed": False, "reason": ""},
+        "parse_success": True,
+    })
+
+    assert outcome == "answered"
+
+
+def test_a_parsed_reply_citing_nothing_is_escalated_as_ungrounded(monkeypatch, tmp_path):
+    html, outcome = _sent(monkeypatch, tmp_path, {
+        "answer": "",
+        "citations": [],
+        "escalation": {"needed": False, "reason": ""},
+        "parse_success": True,
+    })
+
+    assert outcome == "escalated_ungrounded"
+    assert "I couldn't find a policy that answers this." in html
+
+
+
+@pytest.mark.parametrize("citations", ["5", '"AUP 4.7"', '{"doc_title": "AUP"}', '["x"]', "[{}]"])
+def test_a_reply_citing_only_junk_is_ungrounded_not_a_crash(monkeypatch, tmp_path, citations):
+    """Parser and bot together: before, a string reached render_answer as an
+    "answered" reply and raised, and `5` raised in the parse itself."""
+    result = parse_agent_response('{"citations": %s, "escalation": {"needed": false, "reason": ""}}' % citations)
+    html, outcome = _sent(monkeypatch, tmp_path, result)
+
+    assert outcome == "escalated_ungrounded"
+    assert "I couldn't find a policy that answers this." in html
+
+
+def test_a_reply_with_a_null_escalation_is_answered_from_its_citations(monkeypatch, tmp_path):
+    result = parse_agent_response(
+        '{"citations": [{"doc_title": "AUP", "section": "Use", "clause": "", "clause_number": "4.7", "quote": "q"}], '
+        '"escalation": null}'
+    )
+    _, outcome = _sent(monkeypatch, tmp_path, result)
+
+    assert outcome == "answered"
+
+
+def test_a_numeric_clause_number_renders_instead_of_crashing(monkeypatch, tmp_path):
+    result = parse_agent_response(
+        '{"citations": [{"doc_title": "AUP", "section": "Software", "clause": "Installation", "clause_number": 4.7, '
+        '"quote": "Only IT may install software."}], "escalation": {"needed": false, "reason": ""}}'
+    )
+    html, outcome = _sent(monkeypatch, tmp_path, result)
+
+    assert outcome == "answered"
+    assert "<b>Clause 4.7:</b> Installation" in html

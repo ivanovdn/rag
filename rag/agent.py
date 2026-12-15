@@ -65,8 +65,16 @@ class ComplianceAnswer(BaseModel):
 # Re-measure both constants below if you edit the prompt; the guard in
 # tests/unit/test_llm_config.py pins them to its character count.
 FIXED_OVERHEAD_TOKENS = 571
-# Largest source payload observed in Phoenix (~1257 tokens), rounded up.
-MAX_SOURCE_TOKENS = 1300
+# Largest source payload observed in Phoenix: a 2091-token prompt on 2026-11-12
+# minus FIXED_OVERHEAD_TOKENS (~1520), rounded up. Was 1300 (stale).
+MAX_SOURCE_TOKENS = 1600
+
+
+def request_budget_ok(num_ctx: int, num_predict: int) -> bool:
+    """The largest observed prompt plus the reply cap must fit in the window.
+    Ollama trims a prompt that does not, which would silently drop the system
+    prompt or the sources."""
+    return FIXED_OVERHEAD_TOKENS + MAX_SOURCE_TOKENS + num_predict <= num_ctx
 
 SYSTEM_PROMPT = """\
 You are an internal Compliance Policy Locator. You find the company policy that answers the user's question and show exactly where it is.
@@ -150,10 +158,11 @@ def get_llm(model: str | None = None, timeout: float | None = None):
     first.
 
     `timeout` overrides the request timeout for callers whose output is small
-    and whose failure has a cheap fallback (the query rewrite). Such a call is
-    also not retried by the OpenAI client: its default of 3 retries plus
-    llama-index's own retry on timeouts would turn a 20s bound into ~80s on a
-    hung server. Ollama's client does not retry, so it needs nothing.
+    and whose failure has a cheap fallback (the query rewrite, the policy-list
+    check). Such a call is also not retried by the OpenAI client: its default of
+    3 retries plus llama-index's own retry on timeouts would turn a 20s bound
+    into ~80s on a hung server. Ollama's client does not retry, so it needs
+    nothing.
     """
     bounded = timeout is not None
     timeout = float(timeout if bounded else settings.active_request_timeout)
@@ -192,10 +201,9 @@ def get_llm(model: str | None = None, timeout: float | None = None):
             # num_ctx: settings.ollama_num_ctx (4096) is the only value the
             # upstream crash matrix proved safe against the MoE+CUDA fault —
             # see docs/superpowers/specs/2026-09-17-ollama-moe-cuda-crash.md.
-            # num_predict=1024 is ~66% headroom over the observed max
-            # completion (617 tokens, Phoenix spans) and, unlike the old
-            # 4096, actually fits alongside the prompt in that same window.
-            additional_kwargs={"num_predict": 1024, "num_ctx": settings.ollama_num_ctx},
+            # num_predict: settings.ollama_num_predict (1024 by default). It shares
+            # num_ctx with the prompt -- request_budget_ok says whether a pair fits.
+            additional_kwargs={"num_predict": settings.ollama_num_predict, "num_ctx": settings.ollama_num_ctx},
         )
 
 
