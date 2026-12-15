@@ -197,7 +197,7 @@ TEAMS_CLIENT_SECRET=...
 TEAMS_REFRESH_TOKEN=...
 ```
 
-#### `TEAMS_CLIENT_SECRET` — it expires, and nothing warns you
+#### `TEAMS_CLIENT_SECRET` — it expires; record the date so the watchdog can warn you
 
 It comes from the Azure app registration: **App registrations → the app → Certificates
 & secrets → Client secrets → New client secret**. Copy the **Value** column the moment
@@ -208,14 +208,17 @@ The dialog defaults to a **6-month** lifetime. Prefer 24 months: it is the same 
 of work and four times the runway.
 
 A secret's expiry is knowable the day it is created, but it lives only in the portal —
-`.env` holds the value and nothing about its lifetime, and the app cannot read its own
-registration without `Application.Read.All`, which it should not have for this. So
-**write the date in `.env.example` next to the key** when you rotate. That comment is
-the only place in this repo the date can live.
+the app cannot read its own registration without `Application.Read.All`, which it should
+not have for this. So **write the date in the deployed `~/rag/.env`, as a
+`# Expires: YYYY-MM-DD` line above `TEAMS_CLIENT_SECRET`** (the format `.env.example`
+shows). The watchdog reads that line and nothing else from `.env`: it shows the date in
+the weekday summary, flags it from 30 days, and alerts from 7 days (see "Watchdog
+alert"). It reads the **first** dated line, so on rotation change that line rather than
+adding a second one.
 
 When it does expire, the bot logs `AADSTS7000222 is terminal — retrying will not fix
 it` once, then keeps polling and failing with a 401 per cycle. Create a new secret, put
-it in `.env`, and recreate the container — `docker compose -f docker-compose-remote.yml
+it in `.env`, change its `# Expires:` line to the new date, and recreate the container — `docker compose -f docker-compose-remote.yml
 up -d`, **not** `restart`, which reuses the environment the container was created with
 and would come back on the dead secret.
 
@@ -597,7 +600,8 @@ scp <old-host>:<repo>/channels/teams/data/bot_state.json     ./channels/teams/da
   - the bot's log: tracing failed to start (`tracing-off`), Teams sign-in failing (`teams-auth`), users got "service temporarily unavailable" (`event:unavailable`), the answer worker died (`event:worker`), Teams unreachable on most polls (`graph`);
   - the backends on the GPU host, through `--probe` (`probe:<name>`);
   - a reboot (`event:reboot`) and a new folder in `/var/crash`, which kdump leaves after every kernel panic (`event:crash`);
-  - process crashes in the kernel log, if it is readable (`host-faults`); disk at least 90% full (`disk`); under 10% memory available (`memory`).
+  - process crashes in the kernel log, if it is readable (`host-faults`); disk at least 90% full (`disk`); under 10% memory available (`memory`);
+  - the Teams app's Azure client secret, from the `# Expires: YYYY-MM-DD` line in `~/rag/.env` (Step 10): 7 days or fewer left (`secret:expiring`), already expired (`secret:expired`). Only that date is read from `.env`.
 - **From the laptop, every 5 min from launchd (`--outside`):** the VM doesn't answer SSH or hangs (`outside:ssh`), the VM's watchdog hasn't completed a run for 15 min (`outside:watchdog`), the bot stopped polling (`outside:heartbeat`), Phoenix doesn't answer (`outside:phoenix`). If the laptop can't reach the GPU host either, it's off the office network and the run is skipped silently.
 
 **How alerts behave:**
@@ -607,6 +611,7 @@ scp <old-host>:<repo>/channels/teams/data/bot_state.json     ./channels/teams/da
 - Held-back problems are printed to the log with "(held back until it repeats on the next run)", so a `--dry-run` shows them too.
 - A deploy can produce one alert and its recovery; that is expected.
 - **The 07:05 UTC weekday summary is the proof it's alive:** no card on a weekday morning means something in the chain is broken.
+- The summary always has a "Teams client secret" line: its expiry date and days left, ⚠️ from 30 days, or "expiry date not recorded" if `.env` has no dated `# Expires:` line.
 
 **Where things live:**
 
@@ -625,10 +630,19 @@ python3 --version; id -nG; ls /var/crash | head -3; grep -E '^(OLLAMA_REMOTE_URL
 # 2. Optional, a change to the shared VM: let the watchdog read the kernel log
 #    (only if `id -nG` shows neither adm nor systemd-journal; takes effect after re-login / cron restart)
 sudo usermod -aG systemd-journal $USER
-# 3. In Teams: Workflows → "Post to a chat when a webhook request is received" → pick the chat → copy the URL
+# 3. In Teams: Workflows → "Post to a chat when a webhook request is received" → Post as: Flow bot,
+#    Post in: Chat with Flow bot, Recipient: yourself (only you see the cards; a group chat or channel
+#    can be chosen later by editing the flow) → copy the URL
 # 4. Store the URL (paste it, Enter, Ctrl-D), so it never lands in shell history
 mkdir -p ~/.config/compliance-bot ~/.local/state && install -m 600 /dev/null ~/.config/compliance-bot/watchdog-webhook-url && cat > ~/.config/compliance-bot/watchdog-webhook-url
-# 5. A test card
+# 5. The client secret's expiry date (Azure portal → App registrations → the bot's app → Certificates & secrets
+#    → the secret in use → Expires). First see whether a dated line is already there:
+grep -n 'Expires:' ~/rag/.env
+#    No dated line: append one (plain printf — a `{ ...; } >> file` group leaks VS Code terminal markers into the file).
+#    A stale one: edit it in place instead; the watchdog reads the first dated line.
+printf '%s\n' '# Expires: YYYY-MM-DD' >> ~/rag/.env
+cd ~/rag && docker compose -f docker-compose-remote.yml config -q && echo ".env OK"
+# 5b. A test card
 cd ~/rag && git pull && python3 scripts/watchdog.py --test
 # 6. End-to-end on throwaway state: one "does not exist" card, then nothing (deduplicated), then a recovery
 python3 scripts/watchdog.py --containers rag-bot-1,watchdog-test-missing --state /tmp/wd-e2e.json; python3 scripts/watchdog.py --containers rag-bot-1,watchdog-test-missing --state /tmp/wd-e2e.json

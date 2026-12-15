@@ -194,8 +194,8 @@ def evaluate(facts: dict, baseline: dict) -> tuple[dict[str, str], dict]:
     elif days is not None and days <= SECRET_ALERT_DAYS:
         problems["secret:expiring"] = (
             f"The Teams app's Azure client secret expires in {days} day(s), on {facts['secret_expires']}. "
-            "Create a new one in Azure, put it and its new '# Expires:' line in ~/rag/.env, "
-            "then `up -d` (SETUP.md Step 10)."
+            "Create a new one in Azure, put it in ~/rag/.env and change its '# Expires:' line "
+            "to the new date, then `up -d` (SETUP.md Step 10)."
         )
 
     return problems, {"containers": containers, "boot_id": facts["boot_id"], "crash": facts["crash_entries"]}
