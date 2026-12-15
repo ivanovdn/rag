@@ -563,8 +563,14 @@ def test_the_log_lines_it_watches_still_exist_in_the_bot():
     """A reworded print() in the bot would silently switch a watchdog check off."""
     source = "".join(Path(p).read_text(encoding="utf-8")
                      for p in ("channels/teams/bot.py", "channels/teams/auth.py", "rag/observability.py"))
-    for needle in (wd.LOG_TRACING_OFF, *wd.LOG_AUTH, wd.LOG_UNAVAILABLE, wd.LOG_WORKER_DIED, wd.LOG_GRAPH):
+    for needle in (wd.LOG_TRACING_OFF, *wd.LOG_AUTH, wd.LOG_WORKER_DIED, wd.LOG_GRAPH):
         assert needle in source, needle
+    # Since the policy-list change the bot builds this line from two parts:
+    # print(f"[worker] {log}") with log="Unavailable notice sent". Pin both halves.
+    bot_source = Path("channels/teams/bot.py").read_text(encoding="utf-8")
+    assert 'print(f"[worker] {log}")' in bot_source
+    assert '"Unavailable notice sent"' in bot_source
+    assert wd.LOG_UNAVAILABLE == "[worker] " + "Unavailable notice sent"
 
 
 # --- outside mode -------------------------------------------------------------

@@ -37,9 +37,10 @@ FIRST_RUN_LOOKBACK_S = 300
 DISK_MAX_USED_PCT = 90.0
 MEM_MIN_AVAILABLE_PCT = 10.0
 # Failed chat-list polls per run. The bot prints LOG_GRAPH once per poll whose
-# chat list did not come back, whatever the cause (timeout, 5xx, 429, 403). In
-# idle hours it polls every 30s and a timeout adds 10s, so an outage leaves ~7
-# per 5-minute run; 5 catches that, and it must repeat on the next run (CONFIRM_PREFIXES).
+# chat list did not come back, whatever the cause (timeout, 5xx, 429, 403). Since
+# 2026-12-15 it polls every 5s around the clock and a timeout adds 10s, so an
+# outage leaves ~20 per 5-minute run; 5 catches that while one slow poll does not,
+# and it must repeat on the next run (CONFIRM_PREFIXES).
 GRAPH_FAILS_PER_RUN = 5
 WATCHDOG_MAX_AGE_S = 900
 
