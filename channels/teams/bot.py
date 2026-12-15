@@ -183,6 +183,15 @@ def _run_rag(question: str) -> dict:
         return result
 
 
+def _polling_summary() -> str:
+    """The startup line saying how often Graph is polled."""
+    fast, idle = settings.teams_poll_interval, settings.teams_idle_poll_interval
+    if fast == idle:
+        return f"Polling every {fast}s, around the clock"
+    start, end = settings.teams_business_hours_start_utc, settings.teams_business_hours_end_utc
+    return f"Polling every {fast}s ({start:02d}-{end:02d} UTC Mon-Fri), {idle}s otherwise"
+
+
 def _startup_identity() -> tuple[list[str], str]:
     """The startup banner's answer to "which code, and which model, is this?"
 
@@ -1116,10 +1125,12 @@ class TeamsBot:
     def _current_poll_interval(now):
         """Poll fast during the working week, slowly otherwise.
 
-        The bot is a business-hours tool; polling every 5s around the clock
-        spends roughly 70% of its Graph budget on hours nobody is asking.
-        `now` must be timezone-aware UTC. The window is configured in UTC
-        (default 07-19, i.e. 09/10-21/22 Kyiv) so it needs no tz database.
+        Both intervals default to 5s (owner, 2026-12-15: offices in Ukraine,
+        Argentina and the US, and a quiet cycle is one Graph call), so by
+        default this returns 5s at any hour; the window matters only when
+        TEAMS_IDLE_POLL_INTERVAL is raised. `now` must be timezone-aware UTC.
+        The window is configured in UTC (default 07-19, i.e. 09/10-21/22 Kyiv)
+        so it needs no tz database.
 
         start/end need not be ordered: start > end (e.g. 22-6) is a window that
         wraps past midnight, not an empty one — treating it as start <= hour < end
@@ -1426,7 +1437,7 @@ class TeamsBot:
         """Wait between poll cycles, but wake immediately on shutdown.
 
         MUST stay an Event.wait and never go back to time.sleep(): a SIGTERM
-        arriving during the idle interval (teams_idle_poll_interval, 30s) would then
+        arriving during a long interval (teams_idle_poll_interval raised to 30s) would then
         sit out the whole interval and be SIGKILLed before ever reaching the drain,
         so the handler would be installed and do nothing. Returns True if shutdown
         woke it, False on timeout — same contract as Event.wait.
@@ -1485,11 +1496,7 @@ class TeamsBot:
             lines, self._llm_digest_at_startup = _startup_identity()
             for line in lines:
                 print(line)
-            print(
-                f"Polling every {settings.teams_poll_interval}s "
-                f"({settings.teams_business_hours_start_utc:02d}-{settings.teams_business_hours_end_utc:02d} UTC Mon-Fri), "
-                f"{settings.teams_idle_poll_interval}s otherwise"
-            )
+            print(_polling_summary())
             print("Workers: 1 (single-threaded by design — see _work_q comment)")
             if graceful:
                 print(

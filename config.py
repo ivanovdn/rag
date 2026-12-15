@@ -272,7 +272,10 @@ class Settings(BaseSettings):
     teams_client_secret: SecretStr = SecretStr("")
     teams_refresh_token: SecretStr = SecretStr("")
     teams_poll_interval: int = 5
-    teams_idle_poll_interval: int = 30        # outside business hours / weekends
+    # Outside business hours / weekends. Same as teams_poll_interval since 2026-12-15
+    # (offices in Ukraine, Argentina and the US; a quiet cycle is one Graph call), so
+    # the window below only matters if .env raises this.
+    teams_idle_poll_interval: int = 5
     teams_business_hours_start_utc: int = 7   # fast polling from this UTC hour (inclusive), Mon-Fri...
     teams_business_hours_end_utc: int = 19    # ...until this UTC hour (exclusive)
     teams_messages_page_size: int = 5         # $top on the per-chat message fetch (Graph default: 20)

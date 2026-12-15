@@ -98,6 +98,39 @@ def test_wrapped_window_is_fast_just_after_midnight(monkeypatch, pbot):
     assert pbot._current_poll_interval(datetime(2026, 9, 15, 2, 0, tzinfo=timezone.utc)) == 3
 
 
+def _use_code_defaults(monkeypatch):
+    """bot.settings can carry a local .env; these tests pin the code's own defaults."""
+    fields = bot.settings.__class__.model_fields
+    for name in ("teams_poll_interval", "teams_idle_poll_interval",
+                 "teams_business_hours_start_utc", "teams_business_hours_end_utc"):
+        monkeypatch.setattr(bot.settings, name, fields[name].default)
+
+
+@pytest.mark.parametrize("when", [
+    datetime(2026, 12, 15, 11, 0, tzinfo=timezone.utc),  # Tuesday midday
+    datetime(2026, 12, 15, 23, 30, tzinfo=timezone.utc),  # Tuesday, Nashville afternoon
+    datetime(2026, 12, 19, 3, 0, tzinfo=timezone.utc),   # Saturday night
+])
+def test_default_polling_is_5s_around_the_clock(monkeypatch, pbot, when):
+    """Offices in Ukraine, Argentina and the US, and a quiet cycle is one Graph call
+    (owner, 2026-12-15). The off-hours interval stays a setting to raise in .env."""
+    _use_code_defaults(monkeypatch)
+    assert pbot._current_poll_interval(when) == 5
+
+
+def test_startup_line_says_around_the_clock_when_both_intervals_match(monkeypatch):
+    _use_code_defaults(monkeypatch)
+    assert bot._polling_summary() == "Polling every 5s, around the clock"
+
+
+def test_startup_line_names_the_window_when_off_hours_are_slower(monkeypatch):
+    monkeypatch.setattr(bot.settings, "teams_poll_interval", 3)
+    monkeypatch.setattr(bot.settings, "teams_idle_poll_interval", 17)
+    monkeypatch.setattr(bot.settings, "teams_business_hours_start_utc", 9)
+    monkeypatch.setattr(bot.settings, "teams_business_hours_end_utc", 18)
+    assert bot._polling_summary() == "Polling every 3s (09-18 UTC Mon-Fri), 17s otherwise"
+
+
 # --- Per-chat message fetch: $top cap ------------------------------------------
 
 def test_messages_are_requested_with_a_page_cap(monkeypatch, pbot):

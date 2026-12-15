@@ -2,7 +2,7 @@
 
 Internal Compliance Q&A bot using **RAG** (LlamaIndex `AgentWorkflow`, tool-free — retrieval is unconditional, run in code by `rag/search_first.py::prefetch()` before the agent ever runs). Answers employee questions **strictly from approved internal policy DOCX files**; if an answer can't be grounded in policy, it replies that no policy answers it and points to the appropriate team (nothing is forwarded — email escalation is not built).
 
-**Channels:** Microsoft Teams only (one `$expand=lastMessagePreview` call lists the chats; a chat is fetched only when its newest message is unseen — polls every 5s in business hours / 30s otherwise — configurable via `TEAMS_POLL_INTERVAL`/`TEAMS_IDLE_POLL_INTERVAL`/`TEAMS_BUSINESS_HOURS_START_UTC`/`_END_UTC`, UTC Mon-Fri window; imports RAG directly — no HTTP). The bot is the sole entry point; there is no HTTP API.
+**Channels:** Microsoft Teams only (one `$expand=lastMessagePreview` call lists the chats; a chat is fetched only when its newest message is unseen — polls every 5s around the clock (a slower nights/weekends interval is configurable) — via `TEAMS_POLL_INTERVAL`/`TEAMS_IDLE_POLL_INTERVAL`/`TEAMS_BUSINESS_HOURS_START_UTC`/`_END_UTC`, UTC Mon-Fri window; imports RAG directly — no HTTP). The bot is the sole entry point; there is no HTTP API.
 **Deployment:** runs in Docker on a remote **Linux** host (`docker-compose-remote.yml`). All models + Qdrant live on an **NVIDIA Spark** box (`172.20.0.22`); the bot connects out to them. Local dev (everything on localhost) is still supported via env toggles.
 
 ## Commands
@@ -83,7 +83,7 @@ EMBEDDING_QUERY_PREFIX / EMBEDDING_PASSAGE_PREFIX   RERANKER_BACKEND=llama-serve
 RERANKER_MIN_SCORE (0.0 = off; measure from Phoenix reranker.top_score before setting)   RERANKER_DOC_HEADER (false; reranker scores Document|Section|Clause + text, agent sees bare text)
 BM25_ENABLED (off)                        PHOENIX_ENDPOINT (Docker: http://phoenix:6006/v1/traces)
 TEAMS_TENANT_ID / CLIENT_ID / CLIENT_SECRET / REFRESH_TOKEN
-TEAMS_IDLE_POLL_INTERVAL (30s outside business hours) / TEAMS_BUSINESS_HOURS_START_UTC / _END_UTC (07-19 UTC Mon-Fri) / TEAMS_MESSAGES_PAGE_SIZE (5, $top per chat)
+TEAMS_IDLE_POLL_INTERVAL (5s = no slowdown since 2026-12-15) / TEAMS_BUSINESS_HOURS_START_UTC / _END_UTC (07-19 UTC Mon-Fri, used only if idle is raised) / TEAMS_MESSAGES_PAGE_SIZE (5, $top per chat)
 TEAMS_SHUTDOWN_GRACE_SECONDS (12, SIGTERM drain; must stay under the bot service's stop_grace_period — 30s in docker-compose-remote.yml)
 ROUTER_ENABLED (kill switch) / ROUTER_LLM_MODEL (blank=main LLM) / ROUTER_CONFIDENCE_FLOOR (0.6) / POLICY_LIST_MODE=off|watch|on (off) / POLICIES_PAGE_URL (blank = no link)
 QUERY_REWRITE=off|multi|multi_titles|hyde (off)  QUERY_REWRITE_TIMEOUT (20s) — reranker + agent always see the original question
