@@ -1,4 +1,4 @@
-"""Load/soak scenarios for the Teams poll loop at 30-chat scale.
+"""Load/soak scenarios for the Teams poll loop at 30-chat scale (scenario 7: 600).
 
 Every existing bot test exercises one or two chats for a handful of cycles. The
 four bugs found in this branch's review all lived in the INTERACTION between the
@@ -29,6 +29,7 @@ import requests
 
 import channels.teams.bot as bot
 from tests.load.harness import (
+    BOT_USER_ID,
     CYCLIC_NEXTLINK,
     INTERMITTENT_TIMEOUT,
     PERSISTENT_4XX,
@@ -53,6 +54,32 @@ MAX_PROCESSED_BURST = 1_000
 # the traffic seen across the hold. Bounded, but at a different order.
 MAX_PROCESSED_HELD = 6_000
 MAX_STATE_BYTES_HELD = 1_000_000
+
+
+def _seed_old_history(graph, clock):
+    """Give every chat an exchange from long before the bot starts, so the chat
+    list's previews are old -- the state a long-running deployment is in."""
+    for chat_id in graph.chat_ids:
+        graph.add_user_message(chat_id, None, text="an old question")
+        graph._append(chat_id, "ack", sender_name="Compliance Bot", sender_id=BOT_USER_ID)
+        graph._append(chat_id, "answer", sender_name="Compliance Bot", sender_id=BOT_USER_ID)
+    clock.advance(timedelta(hours=3))
+
+
+def _count_watermark_skips(sim):
+    """Record every chat the watermark skip passed over, so a previews scenario
+    cannot pass without the skip having taken part."""
+    hits = []
+    original = sim.tbot._predates_watermark
+
+    def counting(created):
+        skipped = original(created)
+        if skipped:
+            hits.append(created)
+        return skipped
+
+    sim.tbot._predates_watermark = counting
+    return hits
 
 
 # --- 1. steady trickle --------------------------------------------------------
@@ -117,14 +144,25 @@ def test_burst_of_many_messages_in_a_single_cycle(build_sim):
 
 # --- 3. one chat failing on every cycle, run past the 60-minute bound ----------
 
-def test_persistently_failing_chat_holds_then_force_advances(build_sim, capsys):
+@pytest.mark.parametrize("previews", [False, True], ids=["fetch-all", "previews"])
+def test_persistently_failing_chat_holds_then_force_advances(build_sim, capsys, previews):
     """The force-advance path is unreachable without simulating an hour.
 
     chat00 fails on every single cycle. For 60 simulated minutes the watermark
     must be HELD -- even though 29 healthy chats keep producing newer messages --
     and then force-advanced exactly once, with the loss logged. Throughout,
-    healthy chats must keep being answered exactly once each."""
-    sim = build_sim(n_chats=30)
+    healthy chats must keep being answered exactly once each.
+
+    The previews run adds old history and the chat list's previews, so the
+    watermark skip passes over chats with nothing new during the hold."""
+    if previews:
+        clock = FakeClock()
+        graph = FakeGraph(clock, n_chats=30, previews=True)
+        _seed_old_history(graph, clock)
+        sim = build_sim(graph=graph, clock=clock)
+    else:
+        sim = build_sim(n_chats=30)
+    skips = _count_watermark_skips(sim)
     sim.graph.set_failure("chat00", PERSISTENT_4XX)
     rng = random.Random(97531)
     healthy_tokens = []
@@ -175,6 +213,7 @@ def test_persistently_failing_chat_holds_then_force_advances(build_sim, capsys):
     assert not [t for t in stuck_tokens if t in answered]
     # Eviction is blocked for the whole hold and must resume at the force-advance.
     assert min(sim.processed_sizes[first_jump:]) < max(sim.processed_sizes[:first_jump])
+    assert bool(skips) == previews, f"watermark skips: {len(skips)}"
 
 
 # --- 4. intermittent seeded failures across random chats ----------------------
@@ -263,16 +302,23 @@ def test_cyclic_message_nextlink_terminates(build_sim, capsys):
 
 # --- 6. restart with messages in flight ---------------------------------------
 
-def test_restart_redelivers_an_inflight_question_exactly_once(build_sim):
+@pytest.mark.parametrize("previews", [False, True], ids=["fetch-all", "previews"])
+def test_restart_redelivers_an_inflight_question_exactly_once(build_sim, previews):
     """The at-least-once guarantee, end to end across a process restart.
 
     Phase 1 answers three questions normally. Phase 2 is a bot that accepts and
     acks a fourth and then dies before its worker ever runs it -- modelled by a
     fresh TeamsBot with no worker started, which is literally that situation.
     Phase 3 restarts from the same state file and must re-deliver exactly that
-    one question, answer it exactly once, and re-answer nothing else."""
+    one question, answer it exactly once, and re-answer nothing else.
+
+    The previews run adds old history and the chat list's previews, so after the
+    restart the watermark skip passes over the chats with nothing new while the
+    rewound watermark must still let the in-flight question through."""
     clock = FakeClock()
-    graph = FakeGraph(clock, n_chats=5, chats_per_page=3)
+    graph = FakeGraph(clock, n_chats=5, chats_per_page=3, previews=previews)
+    if previews:
+        _seed_old_history(graph, clock)
     tokens = []
 
     # --- phase 1: normal operation ---
@@ -309,7 +355,9 @@ def test_restart_redelivers_an_inflight_question_exactly_once(build_sim):
 
     # --- phase 3: restart ---
     sim_b = build_sim(graph=graph, clock=clock)
+    skips = _count_watermark_skips(sim_b)
     sim_b.run_cycles(3)
+    assert bool(skips) == previews, f"watermark skips after restart: {len(skips)}"
 
     answered = sim_b.answered_tokens()
     assert answered.get("INFLIGHT") == 1, \
@@ -322,6 +370,51 @@ def test_restart_redelivers_an_inflight_question_exactly_once(build_sim):
     # Each bot instance ran exactly one worker of its own.
     sim_b.assert_one_worker_ever()
     sim_a.assert_one_worker_ever()
+
+
+# --- 7. company scale: 600 chats, a quiet check costs the chat list only -------
+
+def test_six_hundred_chats_cost_only_the_chat_list_when_quiet(build_sim):
+    """Rollout to ~600 people (owner, 2026-12-15). Every chat has an old exchange;
+    then a trickle of questions, then quiet. With previews on, a quiet check must
+    be the chat-list pages alone (600 / 50 = 12 calls).
+
+    Before the watermark skip, the processed-id skip alone thrashed here: dormant
+    chats' newest keys are evicted first, so each was fetched, re-added and evicted
+    again -- 612 calls on the first check and ~132 on every quiet one (measured at
+    the production limit of 1000; this fixture's 200 only makes it worse)."""
+    clock = FakeClock()
+    graph = FakeGraph(clock, n_chats=600, chats_per_page=50, previews=True)
+    _seed_old_history(graph, clock)
+    sim = build_sim(graph=graph, clock=clock)
+    rng = random.Random(600)
+    tokens = []
+    calls = []
+
+    def cycle(n, ask_rate):
+        def inject(_):
+            if rng.random() < ask_rate:
+                token = f"Q{len(tokens):04d}"
+                tokens.append(token)
+                graph.add_user_message(graph.chat_ids[rng.randrange(600)], token)
+        for _ in range(n):
+            before = graph.calls
+            sim.run_cycle(advance=timedelta(seconds=5), inject=inject)
+            calls.append(graph.calls - before)
+
+    cycle(5, 0.0)        # startup, nobody asking
+    cycle(200, 0.5)      # ~100 questions over ~17 simulated minutes
+    cycle(15, 0.0)       # quiet again
+
+    assert calls[:5] == [12] * 5, f"startup checks: {calls[:5]}"
+    # A busy check adds at most: the asking chat's fetch, its ack and answer sends,
+    # and the next check's one re-fetch of the chat the bot just answered.
+    assert max(calls[5:205]) <= 12 + 4, f"busy checks peaked at {max(calls[5:205])}"
+    assert calls[-10:] == [12] * 10, f"quiet checks: {calls[-10:]}"
+    assert len(tokens) > 80
+    sim.assert_no_duplicate_answers()
+    sim.assert_all_answered(tokens)
+    assert not sim.errors, sim.errors
 
 
 # --- harness self-check -------------------------------------------------------

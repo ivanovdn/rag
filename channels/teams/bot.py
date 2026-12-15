@@ -49,6 +49,12 @@ _CHATS_PAGE_SIZE = 50
 # line and an incomplete cycle, never a hang.
 _CHATS_MAX_PAGES = 20      # /me/chats: bounds a cyclic/self-referential nextLink
 _MESSAGES_MAX_PAGES = 10   # per-chat messages: bounds how far back a burst pages
+# A chat is skipped on its preview's time only when that time is this far before
+# last_check. The chats that need the skip are dormant -- hours or days old -- so the
+# margin costs nothing, and it absorbs any rounding or skew between the preview's
+# createdDateTime and the message's own, which has not been checked against live
+# Graph (the 2026-10-07 probe confirmed the field is present, not its precision).
+_PREVIEW_SKIP_MARGIN = timedelta(seconds=60)
 
 # Branch review Fix D: this reach constant sets a ceiling on outage recovery,
 # not just burst handling. Once an outage runs longer than roughly
@@ -1099,6 +1105,24 @@ class TeamsBot:
 
         return True, None
 
+    def _predates_watermark(self, created_datetime):
+        """True when a Graph createdDateTime is more than _PREVIEW_SKIP_MARGIN before last_check.
+
+        A stricter form of the comparison _should_process_message uses to file a
+        message as old_message (created <= last_check). Anything unreadable --
+        missing, malformed, or without a timezone -- is False: the caller then
+        fetches, failing open.
+        """
+        if not isinstance(created_datetime, str) or not created_datetime:
+            return False
+        try:
+            created = datetime.fromisoformat(created_datetime.replace("Z", "+00:00"))
+        except ValueError:
+            return False
+        if created.tzinfo is None:
+            return False
+        return created <= self.last_check - _PREVIEW_SKIP_MARGIN
+
     def _mark_processed(self, message_key):
         """Record a message key as seen.
 
@@ -1216,8 +1240,19 @@ class TeamsBot:
             #
             # A missing or malformed preview falls through to the fetch: absence of
             # evidence is not evidence the chat is quiet.
+            #
+            # The id skip alone does not scale: processed_messages evicts oldest
+            # first, so a dormant chat's newest key goes first, the chat is fetched,
+            # its keys re-added and evicted again. Simulated at 600 chats with the
+            # production limit: ~132 Graph calls per quiet check instead of 12
+            # (tests/load, scenario 7). The watermark skip needs no memory: a chat
+            # whose newest message is before last_check holds nothing
+            # _should_process_message would accept (it files those as old_message);
+            # _PREVIEW_SKIP_MARGIN keeps a minute's distance from the watermark.
             preview_id = safe_get_nested(chat, "lastMessagePreview", "id")
             if preview_id and _message_key(chat_id, preview_id) in self.processed_messages:
+                continue
+            if self._predates_watermark(safe_get_nested(chat, "lastMessagePreview", "createdDateTime")):
                 continue
 
             messages, chat_complete = self._get_chat_messages(chat_id)
