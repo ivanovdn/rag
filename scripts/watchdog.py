@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import shutil
 import socket
 import subprocess
@@ -24,7 +25,7 @@ import sys
 import time
 import traceback
 import urllib.request
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 WATCHED = ("rag-bot-1", "rag-phoenix-1")
@@ -43,6 +44,12 @@ MEM_MIN_AVAILABLE_PCT = 10.0
 # and it must repeat on the next run (CONFIRM_PREFIXES).
 GRAPH_FAILS_PER_RUN = 5
 WATCHDOG_MAX_AGE_S = 900
+# The Teams app's Azure client secret. The first one expired on 2026-10-06 with no
+# warning and took the bot down. At SECRET_ALERT_DAYS or fewer it is a problem
+# (reminded every REMIND_EVERY_S); the daily summary flags it from
+# SECRET_SUMMARY_WARN_DAYS. Days are UTC calendar days.
+SECRET_ALERT_DAYS = 7
+SECRET_SUMMARY_WARN_DAYS = 30
 
 # Lines the bot prints (channels/teams/bot.py, channels/teams/auth.py,
 # rag/observability.py). Matched as substrings, so a rename there would switch
@@ -58,6 +65,10 @@ LOG_GRAPH = "WARNING: chat list fetch incomplete"
 CONFIRM_PREFIXES = ("probe:", "graph", "outside:")
 REPO = Path(__file__).resolve().parent.parent
 HEARTBEAT_FILE = REPO / "channels/teams/data/bot_state.json"
+# Holds the client secret and the refresh token: only the expiry date is read out
+# of it (_secret_expiry), never any other line, value or error text.
+ENV_FILE = REPO / ".env"
+_EXPIRES_RE = re.compile(r"^#\s*Expires:\s*(\d{4}-\d{2}-\d{2})\s*$")
 STATE_FILE = Path.home() / ".local/state/compliance-bot-watchdog.json"
 # A secret: whoever holds the URL can post into the chat. Never print it.
 WEBHOOK_FILE = Path.home() / ".config/compliance-bot/watchdog-webhook-url"
@@ -174,6 +185,18 @@ def evaluate(facts: dict, baseline: dict) -> tuple[dict[str, str], dict]:
             f"the kernel logged {facts['kernel_faults']} process crash(es) since the last check: "
             f"host hardware suspected (as on 2026-10-21). Latest: {facts['kernel_sample']}"
         )
+    days = _days_left(facts["secret_expires"], now)
+    if days is not None and days < 0:
+        problems["secret:expired"] = (
+            f"The Teams app's Azure client secret expired on {facts['secret_expires']}: the bot "
+            "cannot sign in to Teams until it is replaced (SETUP.md Step 10)."
+        )
+    elif days is not None and days <= SECRET_ALERT_DAYS:
+        problems["secret:expiring"] = (
+            f"The Teams app's Azure client secret expires in {days} day(s), on {facts['secret_expires']}. "
+            "Create a new one in Azure, put it and its new '# Expires:' line in ~/rag/.env, "
+            "then `up -d` (SETUP.md Step 10)."
+        )
 
     return problems, {"containers": containers, "boot_id": facts["boot_id"], "crash": facts["crash_entries"]}
 
@@ -232,9 +255,48 @@ def summary(facts: dict, state: dict) -> list[str]:
     lines.append(f"• kernel crash dumps in /var/crash: {len(kernel)}" + (f", newest {max(kernel)}" if kernel else ""))
     if facts["kernel_faults"] is None:
         lines.append("• kernel log: not readable by this user; crash dumps and reboots are still watched")
+    lines.append(_secret_line(facts["secret_expires"], now))
     last = state.get("last_run")
     lines.append(f"• last 5-minute check: {_ago(now - last)} ago" if last else "• last 5-minute check: never")
     return lines
+
+
+def _days_left(expires: str | None, now: float) -> int | None:
+    """Whole UTC calendar days from `now` until the recorded expiry date."""
+    if expires is None:
+        return None
+    return (date.fromisoformat(expires) - datetime.fromtimestamp(now, timezone.utc).date()).days
+
+
+def _secret_line(expires: str | None, now: float) -> str:
+    days = _days_left(expires, now)
+    if days is None:
+        return ("• Teams client secret: expiry date not recorded "
+                "(add '# Expires: YYYY-MM-DD' to ~/rag/.env)")
+    if days < 0:
+        return f"• ⚠️ Teams client secret: EXPIRED on {expires}"
+    flag = "⚠️ " if days <= SECRET_SUMMARY_WARN_DAYS else ""
+    return f"• {flag}Teams client secret: expires {expires} (in {days} days)"
+
+
+def _secret_expiry(env_file: Path) -> str | None:
+    """The date on the first '# Expires: YYYY-MM-DD' line of .env, or None.
+
+    .env holds the client secret and the refresh token, so nothing else leaves
+    this function: no other line, and no exception text (a missing file, an
+    unreadable one or an impossible date all read as "not recorded")."""
+    try:
+        text = env_file.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+    for line in text.splitlines():
+        match = _EXPIRES_RE.match(line)
+        if match:
+            try:
+                return date.fromisoformat(match.group(1)).isoformat()
+            except ValueError:
+                return None
+    return None
 
 
 def _docker_time(value: str) -> float:
@@ -323,7 +385,7 @@ def _probe(opener, url: str) -> str | None:
 
 
 def collect_facts(run, opener, now: float, since: float, containers: list[str], probes: dict[str, str],
-                  root: Path = Path("/"), heartbeat: Path = HEARTBEAT_FILE) -> dict:
+                  root: Path = Path("/"), heartbeat: Path = HEARTBEAT_FILE, env_file: Path = ENV_FILE) -> dict:
     """Observe; never change anything. `run` is subprocess.run, `opener` is
     urllib.request.urlopen and `root` is "/" -- all injected for tests."""
     facts: dict = {"now": now, "docker_error": None, "containers": {}, "heartbeat_mtime": None, "logs": None}
@@ -364,6 +426,7 @@ def collect_facts(run, opener, now: float, since: float, containers: list[str], 
     facts["kernel_faults"], facts["kernel_sample"] = _kernel(run, since)
     facts["probes"] = {name: _probe(opener, url) for name, url in probes.items()}
     facts.update(_host(root))
+    facts["secret_expires"] = _secret_expiry(env_file)
     return facts
 
 

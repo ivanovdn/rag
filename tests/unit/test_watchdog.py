@@ -10,7 +10,7 @@ import os
 import subprocess
 import sys
 import urllib.error
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -18,6 +18,13 @@ import pytest
 import scripts.watchdog as wd
 
 NOW = 1_792_900_000.0
+
+
+def day(n):
+    """The UTC date n days after NOW (2026-10-25), as the ISO string .env holds."""
+    return (datetime.fromtimestamp(NOW, timezone.utc).date() + timedelta(days=n)).isoformat()
+
+
 BOT_ID = "a" * 64
 PHX_ID = "b" * 64
 CRASH = ["202610230707|1792738071", "_usr_bin_runc.0.crash|1792738070"]
@@ -35,7 +42,7 @@ def running(restarts=0, cid=BOT_ID, health=None, status="running", started_ago=3
 
 def make_facts(bot=None, phoenix=None, containers=None, heartbeat_age=30, kernel_faults=0,
                docker_error=None, logs=QUIET_LOGS, probes=None, boot_id="boot-1",
-               uptime_s=3 * 86400, crash_entries=None, disk=40.0, mem=60.0):
+               uptime_s=3 * 86400, crash_entries=None, disk=40.0, mem=60.0, secret_expires=day(365)):
     if containers is None:
         containers = {
             "rag-bot-1": bot if bot is not None else running(),
@@ -55,6 +62,7 @@ def make_facts(bot=None, phoenix=None, containers=None, heartbeat_age=30, kernel
         "crash_entries": crash_entries if crash_entries is not None else list(CRASH),
         "disk_used_pct": disk,
         "mem_available_pct": mem,
+        "secret_expires": secret_expires,
     }
 
 
@@ -319,7 +327,8 @@ def fake_root(tmp_path, crash=("202610230707",)):
 
 def collect(run, tmp_path, containers=("rag-bot-1",), probes=None, opener=None):
     return wd.collect_facts(run, opener or fake_opener(), NOW, since=NOW - 300, containers=list(containers),
-                            probes=probes or {}, root=fake_root(tmp_path), heartbeat=tmp_path / "bot_state.json")
+                            probes=probes or {}, root=fake_root(tmp_path), heartbeat=tmp_path / "bot_state.json",
+                            env_file=tmp_path / ".env")  # never the developer's real .env
 
 
 def stamp_of(t):
@@ -557,6 +566,72 @@ def test_the_watchdog_imports_only_the_standard_library():
         elif isinstance(node, ast.ImportFrom) and node.level == 0:
             names.add(node.module.split(".")[0])
     assert names <= set(sys.stdlib_module_names)
+
+
+# --- the Teams app's client secret ----------------------------------------------
+# The first one expired on 2026-10-06 with no warning and took the bot down. The
+# date lives in the "# Expires: YYYY-MM-DD" comment .env.example puts above
+# TEAMS_CLIENT_SECRET; .env also holds the secret itself, so only the date may leave.
+
+def test_collect_reads_the_secret_expiry_date_and_nothing_else(tmp_path):
+    (tmp_path / ".env").write_text(
+        "TEAMS_CLIENT_SECRET=s3cr3t-value\n# Expires: 2027-04-06\nTEAMS_REFRESH_TOKEN=r3fresh-value\n")
+    facts = collect(FakeRun({"rag-bot-1": inspected()}), tmp_path)
+    assert facts["secret_expires"] == "2027-04-06"
+    problems, baseline = wd.evaluate(facts, BASELINE)
+    out = "\n".join([json.dumps(facts), json.dumps(problems), json.dumps(baseline),
+                     *wd.summary(facts, {})])
+    for secret in ("s3cr3t-value", "r3fresh-value"):
+        assert secret not in out
+
+
+@pytest.mark.parametrize("content", [
+    None,                                 # no .env at all
+    "TEAMS_CLIENT_SECRET=x\n",            # no date recorded
+    "# Expires: <date>\n",                # .env.example's placeholder, copied unedited
+    "# Expires: 2027-02-30\n",            # not a real day
+])
+def test_an_unusable_env_gives_no_date(tmp_path, content):
+    env = tmp_path / ".env"
+    if content is not None:
+        env.write_text(content)
+    assert wd._secret_expiry(env) is None
+    assert collect(FakeRun({"rag-bot-1": inspected()}), tmp_path)["secret_expires"] is None
+
+
+def test_a_secret_expiring_within_a_week_is_a_problem():
+    problems = problems_of(secret_expires=day(7))
+    assert "7 day(s)" in problems["secret:expiring"]
+    assert day(7) in problems["secret:expiring"]
+    assert not [k for k in problems_of(secret_expires=day(8)) if k.startswith("secret:")]
+
+
+def test_an_expired_secret_is_its_own_problem():
+    problems = problems_of(secret_expires=day(-1))
+    assert "secret:expired" in problems
+    assert "secret:expiring" not in problems
+    assert "secret:expiring" in problems_of(secret_expires=day(0))
+
+
+def test_an_unrecorded_expiry_date_is_not_an_alert():
+    assert not [k for k in problems_of(secret_expires=None) if k.startswith("secret:")]
+
+
+def test_the_daily_summary_shows_the_secret_expiry():
+    def secret_line(expires):
+        lines = wd.summary(make_facts(secret_expires=expires), {"last_run": NOW - 60, "active": {}})
+        return next(line for line in lines if "client secret" in line)
+
+    assert f"expires {day(100)} (in 100 days)" in secret_line(day(100))
+    assert "⚠️" not in secret_line(day(100))
+    assert secret_line(day(20)).startswith("• ⚠️")
+    assert secret_line(day(30)).startswith("• ⚠️")        # the flag's edge, inclusive
+    assert "⚠️" not in secret_line(day(31))
+    assert "EXPIRED" in secret_line(day(-3))
+    assert "EXPIRED" not in secret_line(day(0))            # expires today: not yet expired
+    unrecorded = secret_line(None)
+    assert "expiry date not recorded" in unrecorded
+    assert "# Expires: YYYY-MM-DD" in unrecorded
 
 
 def test_the_log_lines_it_watches_still_exist_in_the_bot():
