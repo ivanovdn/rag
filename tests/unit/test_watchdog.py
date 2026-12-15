@@ -617,6 +617,23 @@ def test_an_unrecorded_expiry_date_is_not_an_alert():
     assert not [k for k in problems_of(secret_expires=None) if k.startswith("secret:")]
 
 
+def test_a_secret_that_expires_is_not_reported_as_recovered():
+    """Expiring → expired is the problem getting worse: one 'expired' alert, no green line."""
+    _, active = wd.plan_messages(problems_of(secret_expires=day(0)), {}, NOW)
+    messages, active = wd.plan_messages(problems_of(secret_expires=day(-1)), active, NOW + 60)
+    assert len(messages) == 1
+    assert messages[0].startswith("⚠️") and "expired on" in messages[0]
+    assert set(active) == {"secret:expired"}
+
+
+@pytest.mark.parametrize("before", [day(3), day(-1)])
+def test_a_rotated_secret_is_a_recovery(before):
+    _, active = wd.plan_messages(problems_of(secret_expires=before), {}, NOW)
+    messages, active = wd.plan_messages(problems_of(secret_expires=day(700)), active, NOW + 60)
+    assert len(messages) == 1 and messages[0].startswith("✅ Recovered")
+    assert active == {}
+
+
 def test_the_daily_summary_shows_the_secret_expiry():
     def secret_line(expires):
         lines = wd.summary(make_facts(secret_expires=expires), {"last_run": NOW - 60, "active": {}})

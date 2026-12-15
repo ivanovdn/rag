@@ -213,12 +213,12 @@ not have for this. So **write the date in the deployed `~/rag/.env`, as a
 `# Expires: YYYY-MM-DD` line above `TEAMS_CLIENT_SECRET`** (the format `.env.example`
 shows). The watchdog reads that line and nothing else from `.env`: it shows the date in
 the weekday summary, flags it from 30 days, and alerts from 7 days (see "Watchdog
-alert"). It reads the **first** dated line, so on rotation change that line rather than
-adding a second one.
+alert"). It reads the **first** dated line, so on rotation replace that line rather than
+adding a second one — "Watchdog alert" install step 5 has the commands and a read-back.
 
 When it does expire, the bot logs `AADSTS7000222 is terminal — retrying will not fix
 it` once, then keeps polling and failing with a 401 per cycle. Create a new secret, put
-it in `.env`, change its `# Expires:` line to the new date, and recreate the container — `docker compose -f docker-compose-remote.yml
+it in `.env`, replace its `# Expires:` line (install step 5 below), and recreate the container — `docker compose -f docker-compose-remote.yml
 up -d`, **not** `restart`, which reuses the environment the container was created with
 and would come back on the dead secret.
 
@@ -636,21 +636,27 @@ sudo usermod -aG systemd-journal $USER
 # 4. Store the URL (paste it, Enter, Ctrl-D), so it never lands in shell history
 mkdir -p ~/.config/compliance-bot ~/.local/state && install -m 600 /dev/null ~/.config/compliance-bot/watchdog-webhook-url && cat > ~/.config/compliance-bot/watchdog-webhook-url
 # 5. The client secret's expiry date (Azure portal → App registrations → the bot's app → Certificates & secrets
-#    → the secret in use → Expires). First see whether a dated line is already there:
-grep -n 'Expires:' ~/rag/.env
-#    No dated line: append one (plain printf — a `{ ...; } >> file` group leaks VS Code terminal markers into the file).
-#    A stale one: edit it in place instead; the watchdog reads the first dated line.
-printf '%s\n' '# Expires: YYYY-MM-DD' >> ~/rag/.env
+#    → the secret in use → Expires). Also on every rotation. Remove any old '# Expires:' line, then add the new one;
+#    the leading \n keeps it off the last KEY=value if .env doesn't end in a newline. Plain printf: a `{ ...; } >> file`
+#    group leaks VS Code terminal markers into the file.
+sed -i '/^#[[:space:]]*Expires:/d' ~/rag/.env
+printf '\n%s\n' '# Expires: YYYY-MM-DD' >> ~/rag/.env
 cd ~/rag && docker compose -f docker-compose-remote.yml config -q && echo ".env OK"
 # 5b. A test card
 cd ~/rag && git pull && python3 scripts/watchdog.py --test
+# 5c. Read the date back (prints only the summary's secret line): it must show the date, not "not recorded"
+python3 scripts/watchdog.py --daily --dry-run | grep 'client secret'
 # 6. End-to-end on throwaway state: one "does not exist" card, then nothing (deduplicated), then a recovery
 python3 scripts/watchdog.py --containers rag-bot-1,watchdog-test-missing --state /tmp/wd-e2e.json; python3 scripts/watchdog.py --containers rag-bot-1,watchdog-test-missing --state /tmp/wd-e2e.json
 python3 scripts/watchdog.py --containers rag-bot-1 --state /tmp/wd-e2e.json; rm /tmp/wd-e2e.json
 # 7. Probes: the dry run must print nothing — a "(held back …) <name> is not answering" line means that URL or path is wrong
 python3 scripts/watchdog.py --dry-run --probe ollama=<OLLAMA_REMOTE_URL>/api/version --probe qdrant=<QDRANT_REMOTE_URL>/readyz --probe reranker=<RERANKER_URL>/health
-# 8. Cron, keeping the existing lines (@reboot, legal-plugin's pg_dump)
-(crontab -l 2>/dev/null; echo '*/5 * * * * cd $HOME/rag && /usr/bin/python3 scripts/watchdog.py --probe ollama=<OLLAMA_REMOTE_URL>/api/version --probe qdrant=<QDRANT_REMOTE_URL>/readyz --probe reranker=<RERANKER_URL>/health >> $HOME/.local/state/compliance-bot-watchdog.log 2>&1'; echo '5 7 * * 1-5 cd $HOME/rag && /usr/bin/python3 scripts/watchdog.py --daily >> $HOME/.local/state/compliance-bot-watchdog.log 2>&1') | crontab - && crontab -l
+# 8. Cron, keeping the existing lines (@reboot, legal-plugin's pg_dump): copy, append, install, show.
+#    Through files, one simple command per redirect (a ( ... ) group can carry VS Code terminal markers).
+#    ~/crontab.before is the undo: crontab ~/crontab.before
+crontab -l > ~/crontab.before; cp ~/crontab.before ~/crontab.new
+printf '%s\n' '*/5 * * * * cd $HOME/rag && /usr/bin/python3 scripts/watchdog.py --probe ollama=<OLLAMA_REMOTE_URL>/api/version --probe qdrant=<QDRANT_REMOTE_URL>/readyz --probe reranker=<RERANKER_URL>/health >> $HOME/.local/state/compliance-bot-watchdog.log 2>&1' '5 7 * * 1-5 cd $HOME/rag && /usr/bin/python3 scripts/watchdog.py --daily >> $HOME/.local/state/compliance-bot-watchdog.log 2>&1' >> ~/crontab.new
+crontab ~/crontab.new && crontab -l && rm ~/crontab.new
 # 9. Apply the 2g memory caps (recreates the two containers, no build); both must print 2147483648
 docker compose -f docker-compose-remote.yml up -d && docker inspect -f '{{.Name}} {{.HostConfig.Memory}}' rag-bot-1 rag-phoenix-1
 docker compose -f docker-compose-remote.yml logs --since 2m bot | grep -E "Tracing Details|Failed to initialize|Build:"

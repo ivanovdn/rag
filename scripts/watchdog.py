@@ -50,6 +50,11 @@ WATCHDOG_MAX_AGE_S = 900
 # SECRET_SUMMARY_WARN_DAYS. Days are UTC calendar days.
 SECRET_ALERT_DAYS = 7
 SECRET_SUMMARY_WARN_DAYS = 30
+# A problem that replaces another about the same thing: when it appears, the one it
+# replaces is dropped without a "Recovered" line (an expiring secret that expires has
+# got worse, not recovered). Explicit pairs only: a same-prefix rule would also hide
+# real recoveries, e.g. of one probe while another fails.
+SUPERSEDES = {"secret:expired": "secret:expiring"}
 
 # Lines the bot prints (channels/teams/bot.py, channels/teams/auth.py,
 # rag/observability.py). Matched as substrings, so a rename there would switch
@@ -226,8 +231,9 @@ def plan_messages(problems: dict[str, str], active: dict, now: float) -> tuple[l
             new_active[key] = {**prev, "alerted": now, "text": text}
         else:
             new_active[key] = {**prev, "text": text}
+    superseded = {SUPERSEDES[key] for key in problems if key in SUPERSEDES}
     for key, prev in active.items():
-        if key not in problems:
+        if key not in problems and key not in superseded:
             messages.append(f"✅ Recovered after {_ago(now - prev['since'])}: {prev['text']}")
     return messages, new_active
 
