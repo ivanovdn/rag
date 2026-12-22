@@ -654,6 +654,8 @@ python3 scripts/watchdog.py --dry-run --probe ollama=<OLLAMA_REMOTE_URL>/api/ver
 # 8. Cron, keeping the existing lines (@reboot, legal-plugin's pg_dump): copy, append, install, show.
 #    Through files, one simple command per redirect (a ( ... ) group can carry VS Code terminal markers).
 #    ~/crontab.before is the undo: crontab ~/crontab.before
+#    The log folder first: without it cron's `>> ...log` fails before the watchdog starts, and MAILTO="" hides it.
+mkdir -p ~/.local/state
 crontab -l > ~/crontab.before; cp ~/crontab.before ~/crontab.new
 printf '%s\n' '*/5 * * * * cd $HOME/rag && /usr/bin/python3 scripts/watchdog.py --probe ollama=<OLLAMA_REMOTE_URL>/api/version --probe qdrant=<QDRANT_REMOTE_URL>/readyz --probe reranker=<RERANKER_URL>/health >> $HOME/.local/state/compliance-bot-watchdog.log 2>&1' '5 7 * * 1-5 cd $HOME/rag && /usr/bin/python3 scripts/watchdog.py --daily >> $HOME/.local/state/compliance-bot-watchdog.log 2>&1' >> ~/crontab.new
 crontab ~/crontab.new && crontab -l && rm ~/crontab.new
