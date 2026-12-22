@@ -349,8 +349,24 @@ def _kernel(run, since: float) -> tuple[int | None, str]:
         return None, ""
     if r.returncode != 0 or UNREADABLE_JOURNAL_HINT in r.stderr + r.stdout:
         return None, ""
+    if not r.stdout.strip() and not _kernel_log_readable(run):
+        return None, ""
     faults = [line for line in r.stdout.splitlines() if any(p in line for p in FAULT_PATTERNS)]
     return len(faults), (faults[-1][:200] if faults else "")
+
+
+def _kernel_log_readable(run) -> bool:
+    """Whether this user can read the kernel log at all. On the VM (2026-12-22)
+    journalctl exits 0 with no lines and no hint for a user outside adm /
+    systemd-journal, so an empty window cannot tell "quiet" from "blind". The
+    running kernel has always logged something this boot: an empty answer here
+    means blind."""
+    try:
+        r = run(["journalctl", "-k", "-b", "-n", "1", "-o", "cat", "--no-pager"],
+                capture_output=True, text=True, errors="replace", timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return r.returncode == 0 and bool(r.stdout.strip())
 
 
 def _host(root: Path) -> dict:

@@ -261,12 +261,15 @@ def failed(stderr, code=1):
 
 class FakeRun:
     """Stands in for subprocess.run: `docker inspect <name>` answers from a map,
-    `docker logs` and `journalctl` from one canned result each. Records every argv."""
+    `docker logs` and `journalctl` from one canned result each, except the
+    `journalctl -b` readability check, which has its own (readable by default).
+    Records every argv."""
 
-    def __init__(self, inspect=None, logs=None, journal=None):
+    def __init__(self, inspect=None, logs=None, journal=None, journal_boot=None):
         self.inspect = inspect or {}
         self.logs = logs or ok("")
         self.journal = journal or ok("")
+        self.journal_boot = journal_boot or ok("Linux version 6.8.0-90-generic\n")
         self.calls = []
         self.kwargs = []
 
@@ -280,6 +283,8 @@ class FakeRun:
             return result
         if argv[:2] == ["docker", "logs"]:
             return self.logs
+        if "-b" in argv:
+            return self.journal_boot
         return self.journal
 
 
@@ -389,6 +394,25 @@ def test_collect_reports_an_unreadable_kernel_log(tmp_path):
     hint = ok("", "Hint: You are currently not seeing messages from other users and the system.\n")
     facts = collect(FakeRun({"rag-bot-1": inspected()}, journal=hint), tmp_path)
     assert facts["kernel_faults"] is None
+
+
+@pytest.mark.parametrize("boot", [
+    ok(""),                                        # the VM, 2026-12-22: exit 0, no lines, no hint
+    failed("Failed to get journal access"),
+    ok("", "Hint: You are currently not seeing messages from other users and the system.\n"),
+])
+def test_a_silent_kernel_log_that_cannot_be_read_is_unreadable(tmp_path, boot):
+    """journalctl can answer "nothing" for a user who may not read the system
+    journal. The running kernel has always logged something this boot, so an
+    empty boot log means the check is blind, not that the host is clean."""
+    facts = collect(FakeRun({"rag-bot-1": inspected()}, journal=ok(""), journal_boot=boot), tmp_path)
+    assert facts["kernel_faults"] is None
+
+
+def test_a_quiet_window_on_a_readable_kernel_log_is_zero_faults(tmp_path):
+    run = FakeRun({"rag-bot-1": inspected()}, journal=ok(""))
+    assert collect(run, tmp_path)["kernel_faults"] == 0
+    assert ["journalctl", "-k", "-b", "-n", "1", "-o", "cat", "--no-pager"] in run.calls
 
 
 def test_the_heartbeat_is_the_state_file_mtime(tmp_path):
