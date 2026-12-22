@@ -630,9 +630,9 @@ python3 --version; id -nG; ls /var/crash | head -3; grep -E '^(OLLAMA_REMOTE_URL
 # 2. Optional, a change to the shared VM: let the watchdog read the kernel log
 #    (only if `id -nG` shows neither adm nor systemd-journal; takes effect after re-login / cron restart)
 sudo usermod -aG systemd-journal $USER
-# 3. In Teams: Workflows → "Post to a chat when a webhook request is received" → Post as: Flow bot,
-#    Post in: Chat with Flow bot, Recipient: yourself (only you see the cards; a group chat or channel
-#    can be chosen later by editing the flow) → copy the URL
+# 3. In Teams: Apps → Workflows → Create → search "webhook" → "Send webhook alerts from anyone to Teams"
+#    → conversation type "Myself privately" (a private chat with Workflows that only you see) → copy the URL.
+#    Not "…to a chat" (group chats only) nor "…from people in your org" (rejects the watchdog's unsigned posts).
 # 4. Store the URL (paste it, Enter, Ctrl-D), so it never lands in shell history
 mkdir -p ~/.config/compliance-bot ~/.local/state && install -m 600 /dev/null ~/.config/compliance-bot/watchdog-webhook-url && cat > ~/.config/compliance-bot/watchdog-webhook-url
 # 5. The client secret's expiry date (Azure portal → App registrations → the bot's app → Certificates & secrets

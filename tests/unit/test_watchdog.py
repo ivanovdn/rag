@@ -350,8 +350,12 @@ def test_collect_reads_status_restarts_and_start_time(tmp_path):
     assert facts["heartbeat_mtime"] is None
 
 
-def test_collect_marks_a_missing_container(tmp_path):
-    facts = collect(FakeRun({"rag-bot-1": failed("Error: No such object: rag-bot-1\n")}), tmp_path)
+@pytest.mark.parametrize("stderr", [
+    "Error: No such object: rag-bot-1\n",   # Docker up to ~25
+    "error: no such object: rag-bot-1\n",   # Docker 29.10 on the VM, 2026-12-22
+])
+def test_collect_marks_a_missing_container(tmp_path, stderr):
+    facts = collect(FakeRun({"rag-bot-1": failed(stderr)}), tmp_path)
     assert facts["containers"]["rag-bot-1"] is None
     assert facts["docker_error"] is None
     assert facts["logs"] is None

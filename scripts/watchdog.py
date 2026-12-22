@@ -419,7 +419,7 @@ def collect_facts(run, opener, now: float, since: float, containers: list[str], 
             facts["docker_error"] = f"{type(e).__name__}: {e}"
             break
         if r.returncode != 0:
-            if "No such" in r.stderr:
+            if "no such" in r.stderr.lower():  # "Error: No such object" (old) / "error: no such object" (Docker 29)
                 facts["containers"][name] = None
                 continue
             facts["docker_error"] = r.stderr.strip() or f"docker inspect exited {r.returncode}"
