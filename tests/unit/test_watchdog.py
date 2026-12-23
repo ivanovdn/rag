@@ -914,3 +914,65 @@ def test_outside_dry_run_shows_problems_held_back(outside_env, capsys):
 def test_a_malformed_probe_flag_is_rejected():
     with pytest.raises(SystemExit):
         wd.main(["--probe", "no-equals-sign", "--dry-run"])
+
+
+# --- daily numbers: memory ----------------------------------------------------
+# The 2 GiB caps went live on 2026-12-22. The summary shows what `docker stats`
+# shows (cgroup v2 memory.current minus inactive file cache) against memory.max.
+
+GIB = 1024 ** 3
+
+
+def fake_cgroup(root, cid, current, inactive, limit=str(2 * GIB)):
+    d = root / f"sys/fs/cgroup/system.slice/docker-{cid}.scope"
+    d.mkdir(parents=True)
+    (d / "memory.current").write_text(f"{current}\n")
+    (d / "memory.max").write_text(f"{limit}\n")
+    (d / "memory.stat").write_text(f"anon {current - inactive}\ninactive_file {inactive}\nactive_file 4096\n")
+    return root
+
+
+def test_container_memory_is_what_docker_stats_shows(tmp_path):
+    root = fake_cgroup(tmp_path, BOT_ID, current=416038912, inactive=2834432)
+    assert wd._container_memory(root, BOT_ID) == {"used": 416038912 - 2834432, "limit": 2 * GIB}
+
+
+def test_a_container_without_a_limit_has_none(tmp_path):
+    root = fake_cgroup(tmp_path, BOT_ID, current=416038912, inactive=0, limit="max")
+    assert wd._container_memory(root, BOT_ID)["limit"] is None
+
+
+@pytest.mark.parametrize("broken", ["missing", "garbage"])
+def test_unreadable_memory_is_none(tmp_path, broken):
+    if broken == "garbage":
+        fake_cgroup(tmp_path, BOT_ID, current=1, inactive=0)
+        (tmp_path / f"sys/fs/cgroup/system.slice/docker-{BOT_ID}.scope/memory.current").write_text("n/a\n")
+    assert wd._container_memory(tmp_path, BOT_ID) is None
+
+
+def daily(memory=None, questions=None):
+    return {"memory": memory or {}, "questions": questions}
+
+
+def test_the_summary_shows_memory_against_the_limit():
+    mem = {"rag-bot-1": {"used": 413203480, "limit": 2 * GIB}, "rag-phoenix-1": None}
+    text = "\n".join(wd.summary(make_facts(), {"last_run": NOW - 60}, daily(mem)))
+    assert "• rag-bot-1: running, up 1 h 0 min, 0 restart(s), memory 394 MiB of 2.0 GiB (19%)" in text
+    assert "rag-phoenix-1: running (healthy), up 1 h 0 min, 0 restart(s), memory not readable" in text
+
+
+@pytest.mark.parametrize("pct, flagged", [(74, False), (75, True), (80, True)])
+def test_memory_from_three_quarters_of_the_limit_is_flagged(pct, flagged):
+    mem = {"rag-bot-1": {"used": 2 * GIB * pct // 100, "limit": 2 * GIB}}
+    line = next(l for l in wd.summary(make_facts(), {}, daily(mem)) if "rag-bot-1" in l)
+    assert line.startswith("• ⚠️ rag-bot-1:") is flagged
+
+
+def test_memory_without_a_limit_says_so():
+    mem = {"rag-bot-1": {"used": 413203480, "limit": None}}
+    assert any(l.endswith("memory 394 MiB (no limit)") for l in wd.summary(make_facts(), {}, daily(mem)))
+
+
+def test_large_memory_is_shown_in_gib():
+    mem = {"rag-bot-1": {"used": int(1.6 * GIB), "limit": 2 * GIB}}
+    assert any("memory 1.6 GiB of 2.0 GiB (80%)" in l for l in wd.summary(make_facts(), {}, daily(mem)))

@@ -50,6 +50,10 @@ WATCHDOG_MAX_AGE_S = 900
 # SECRET_SUMMARY_WARN_DAYS. Days are UTC calendar days.
 SECRET_ALERT_DAYS = 7
 SECRET_SUMMARY_WARN_DAYS = 30
+# The bot and Phoenix run under 2 GiB caps since 2026-12-22 (docker-compose-remote.yml).
+# The daily summary flags a container from this share of its limit. Summary only:
+# reaching the cap ends in an out-of-memory restart, and a restart already alerts.
+MEMORY_SUMMARY_WARN_PCT = 75
 # A problem that replaces another about the same thing: when it appears, the one it
 # replaces is dropped without a "Recovered" line (an expiring secret that expires has
 # got worse, not recovered). Explicit pairs only: a same-prefix rule would also hide
@@ -238,9 +242,10 @@ def plan_messages(problems: dict[str, str], active: dict, now: float) -> tuple[l
     return messages, new_active
 
 
-def summary(facts: dict, state: dict) -> list[str]:
+def summary(facts: dict, state: dict, daily: dict | None = None) -> list[str]:
     """The weekday-morning status card. Its arrival is itself the proof that the
-    VM, cron, the script and the webhook all still work."""
+    VM, cron, the script and the webhook all still work. `daily` holds the
+    numbers only the summary needs (collect_daily); without it they are left out."""
     now = facts["now"]
     active = state.get("active", {})
     lines = [f"Daily check: {len(active)} open problem(s)" if active else "Daily check: all clear"]
@@ -252,7 +257,9 @@ def summary(facts: dict, state: dict) -> list[str]:
             lines.append(f"• {name}: does not exist")
             continue
         health = f" ({c['health']})" if c["health"] else ""
-        lines.append(f"• {name}: {c['status']}{health}, up {_ago(now - c['started_at'])}, {c['restarts']} restart(s)")
+        flag, memory = _memory_part(daily["memory"].get(name)) if daily is not None else ("", "")
+        lines.append(f"• {flag}{name}: {c['status']}{health}, up {_ago(now - c['started_at'])}, "
+                     f"{c['restarts']} restart(s){memory}")
     lines.append(
         f"• VM: up {_ago(facts['uptime_s'])}, disk {facts['disk_used_pct']:.0f}% used, "
         f"{facts['mem_available_pct']:.0f}% memory available"
@@ -265,6 +272,39 @@ def summary(facts: dict, state: dict) -> list[str]:
     last = state.get("last_run")
     lines.append(f"• last 5-minute check: {_ago(now - last)} ago" if last else "• last 5-minute check: never")
     return lines
+
+
+def _size(n: int) -> str:
+    mib = n / 1024 ** 2
+    return f"{mib:.0f} MiB" if mib < 1024 else f"{mib / 1024:.1f} GiB"
+
+
+def _memory_part(m: dict | None) -> tuple[str, str]:
+    """(flag, text) for a container line: the flag goes after the bullet."""
+    if m is None:
+        return "", ", memory not readable"
+    if m["limit"] is None:
+        return "", f", memory {_size(m['used'])} (no limit)"
+    pct = 100.0 * m["used"] / m["limit"]
+    flag = "⚠️ " if pct >= MEMORY_SUMMARY_WARN_PCT else ""
+    return flag, f", memory {_size(m['used'])} of {_size(m['limit'])} ({pct:.0f}%)"
+
+
+def _container_memory(root: Path, cid: str) -> dict | None:
+    """What `docker stats` shows for a container: cgroup v2 memory.current minus
+    inactive file cache, against memory.max (limit None when unlimited). The
+    cache is left out because the kernel drops it before it kills anything, and
+    Phoenix's SQLite cache alone grows toward the limit (96 of its 464 MiB on
+    2026-12-23). The files are world-readable; None when they cannot be read."""
+    d = root / f"sys/fs/cgroup/system.slice/docker-{cid}.scope"
+    try:
+        current = int((d / "memory.current").read_text())
+        stat = dict(line.split(" ", 1) for line in (d / "memory.stat").read_text().splitlines() if " " in line)
+        inactive = int(stat["inactive_file"])
+        limit = (d / "memory.max").read_text().strip()
+        return {"used": current - inactive, "limit": None if limit == "max" else int(limit)}
+    except (OSError, ValueError, KeyError):
+        return None
 
 
 def _days_left(expires: str | None, now: float) -> int | None:
