@@ -1030,6 +1030,16 @@ def test_questions_are_counted_by_what_happened_to_them():
     assert q["counts"] == {"answered": 3, "no_policy": 2, "policy_list": 1, "other": 3, "unavailable": 1, "failed": 1}
 
 
+def test_only_question_spans_count_even_if_phoenix_ignores_the_name_filter():
+    """Phoenix 13.8 has no `name` filter and ignores unknown parameters; the image
+    is :latest. Each question's child spans carry no outcome and would read as
+    "failed" -- about fifteen false failures per real question."""
+    child = {"name": "search_vectors", "start_time": "2026-10-24T09:00:01", "end_time": "2026-10-24T09:00:02",
+             "attributes": {}}
+    q = wd.collect_questions(phoenix(page(span(), child, dict(child, name="Ollama.chat"))), NOW)
+    assert q["counts"] == {"answered": 1, "no_policy": 0, "policy_list": 0, "other": 0, "unavailable": 0, "failed": 0}
+
+
 def test_answer_time_is_what_the_person_waited():
     spans = [span("answered", took=10, wait_ms=4000), span("escalated", took=30), span("greeting", took=2)]
     assert sorted(wd.collect_questions(phoenix(page(*spans)), NOW)["times"]) == [14.0, 30.0]

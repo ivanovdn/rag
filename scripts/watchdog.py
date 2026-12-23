@@ -349,8 +349,9 @@ def _question_lines(q: dict) -> list[str]:
 
 
 def _phoenix_time(value: str) -> float:
-    """Phoenix writes span times in UTC without a zone ("2026-12-15T15:03:22.667093");
-    a 'Z' or an offset is accepted too. fromisoformat rejects 'Z' before 3.11."""
+    """Phoenix span times are UTC: 15.2 writes "2026-12-11T09:14:05.606233+00:00".
+    A zoneless time is read as UTC and a 'Z' is accepted too (fromisoformat
+    rejects 'Z' before 3.11)."""
     t = datetime.fromisoformat(value[:-1] if value.endswith("Z") else value)
     return (t if t.tzinfo else t.replace(tzinfo=timezone.utc)).timestamp()
 
@@ -383,6 +384,8 @@ def collect_questions(opener, now: float, base: str = PHOENIX_URL) -> dict:
             with opener(urllib.request.Request(url, method="GET"), timeout=20) as response:
                 body = json.load(response)
             for span in body["data"]:
+                if span.get("name") != PHOENIX_SPAN:  # the server-side filter is recent; never trust it alone
+                    continue
                 attrs = span.get("attributes") or {}
                 outcome = attrs.get(OUTCOME_ATTR)
                 bucket = "failed" if outcome is None else OUTCOME_BUCKETS.get(outcome, "other")
