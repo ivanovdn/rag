@@ -612,6 +612,7 @@ scp <old-host>:<repo>/channels/teams/data/bot_state.json     ./channels/teams/da
 - A deploy can produce one alert and its recovery; that is expected.
 - **The 07:05 UTC weekday summary is the proof it's alive:** no card on a weekday morning means something in the chain is broken.
 - The summary always has a "Teams client secret" line: its expiry date and days left, ⚠️ from 30 days, or "expiry date not recorded" if `.env` has no dated `# Expires:` line.
+- It also shows each container's memory against its limit (what `docker stats` shows; ⚠️ from 75 %), the questions of the last 24 h — 72 h on Mondays, so the weekend counts once — by result (answered, no policy found, policy lists, other replies, ⚠️ unavailable, ⚠️ failed), and the typical and slowest answer time, queue included. The questions are read from Phoenix on the VM (`localhost:6006`, project `compliance-bot`), and only their results and times: never their text or who asked. If Phoenix does not answer, that line says so and the rest of the summary is sent. Summary only: none of these numbers sends an alert of its own.
 
 **Where things live:**
 

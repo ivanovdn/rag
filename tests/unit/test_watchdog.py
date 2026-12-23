@@ -493,6 +493,10 @@ def env(tmp_path, monkeypatch):
         return box["facts"]
 
     monkeypatch.setattr(wd, "collect_facts", fake_collect)
+    # The real one reads /sys and calls Phoenix on localhost:6006.
+    box["daily"] = {"memory": {}, "questions": questions(answered=2, times=[12.0])}
+    box["daily_calls"] = []
+    monkeypatch.setattr(wd, "collect_daily", lambda *a, **k: box["daily_calls"].append(a) or box["daily"])
     monkeypatch.setattr(wd.time, "time", lambda: NOW)
     state = tmp_path / "state.json"
     state.write_text(json.dumps({"last_run": NOW - 300, "baseline": BASELINE, "active": {}, "seen": []}))
@@ -1129,3 +1133,24 @@ def test_the_phoenix_fields_it_reads_still_exist_in_the_bot():
     bot = (Path(wd.__file__).resolve().parent.parent / "channels/teams/bot.py").read_text(encoding="utf-8")
     for literal in (wd.PHOENIX_SPAN, wd.OUTCOME_ATTR, wd.WAIT_ATTR):
         assert f'"{literal}"' in bot
+
+
+# --- daily numbers: wiring ----------------------------------------------------
+
+def test_the_daily_summary_includes_the_numbers(env):
+    assert run_main(env, "--daily") == 0
+    (_, payload), = env["sent"]
+    assert "questions (last 24 h): 2 — 2 answered" in json.dumps(payload, ensure_ascii=False)
+    assert len(env["box"]["daily_calls"]) == 1
+
+
+def test_the_five_minute_run_never_asks_phoenix(env):
+    assert run_main(env) == 0
+    assert env["box"]["daily_calls"] == []
+
+
+def test_collect_daily_reads_each_existing_container(tmp_path):
+    root = fake_cgroup(tmp_path, BOT_ID, current=416038912, inactive=2834432)
+    d = wd.collect_daily(phoenix(page()), NOW, {"rag-bot-1": running(), "rag-phoenix-1": None}, root=root)
+    assert d["memory"] == {"rag-bot-1": {"used": 416038912 - 2834432, "limit": 2 * GIB}, "rag-phoenix-1": None}
+    assert d["questions"]["counts"]["answered"] == 0

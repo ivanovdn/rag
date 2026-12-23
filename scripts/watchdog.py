@@ -583,6 +583,16 @@ def collect_facts(run, opener, now: float, since: float, containers: list[str], 
     return facts
 
 
+def collect_daily(opener, now: float, containers: dict, root: Path = Path("/"), phoenix: str = PHOENIX_URL) -> dict:
+    """The numbers only the daily summary shows: each existing container's memory
+    and the questions since the previous summary. Kept out of collect_facts so the
+    5-minute run never calls Phoenix."""
+    return {
+        "memory": {name: _container_memory(root, c["id"]) if c else None for name, c in containers.items()},
+        "questions": collect_questions(opener, now, phoenix),
+    }
+
+
 def card(messages: list[str], host: str) -> dict:
     """A Teams Workflows webhook expects a message with one Adaptive Card attachment."""
     return {
@@ -816,7 +826,8 @@ def _run_vm(args, now: float, stamp: str, host: str, url: str | None, state_path
     facts = collect_facts(subprocess.run, urllib.request.urlopen, now, since, args.containers.split(","), probes)
 
     if args.daily:
-        lines = summary(facts, state)
+        daily = collect_daily(urllib.request.urlopen, now, facts["containers"])
+        lines = summary(facts, state, daily)
         for line in lines:
             print(f"{stamp} {line}")
         return 0 if args.dry_run else _deliver(url, card(lines, host), stamp)
