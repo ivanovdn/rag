@@ -20,10 +20,12 @@ import json
 import re
 import shutil
 import socket
+import statistics
 import subprocess
 import sys
 import time
 import traceback
+import urllib.parse
 import urllib.request
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -90,6 +92,23 @@ GATE = ("172.20.0.22", 11434)
 # Relative to the SSH user's home on the VM.
 REMOTE_WATCHDOG_STATE = ".local/state/compliance-bot-watchdog.json"
 REMOTE_HEARTBEAT = "rag/channels/teams/data/bot_state.json"
+# The daily summary's question counts come from Phoenix on this VM: one span per
+# question (channels/teams/bot.py, _answer), with its outcome and queue wait. A
+# rename there would make every day read "none" in silence --
+# test_the_phoenix_fields_it_reads_still_exist_in_the_bot pins the three names.
+PHOENIX_URL = "http://localhost:6006"
+PHOENIX_PROJECT = "compliance-bot"
+PHOENIX_SPAN = "compliance_request"
+OUTCOME_ATTR = "compliance_request.outcome"
+WAIT_ATTR = "compliance_request.queue_wait_ms"
+PHOENIX_PAGE = 1000
+PHOENIX_MAX_PAGES = 50
+# outcome → summary bucket. No outcome at all means an exception escaped _answer
+# ("failed"); an outcome not listed here counts as an other reply.
+OUTCOME_BUCKETS = {"answered": "answered", "escalated": "no_policy", "escalated_ungrounded": "no_policy",
+                   "escalated_parse_failure": "no_policy", "policy_list": "policy_list",
+                   "unavailable": "unavailable"}
+TIMED_BUCKETS = ("answered", "no_policy")
 
 
 def _ago(seconds: float) -> str:
@@ -269,6 +288,8 @@ def summary(facts: dict, state: dict, daily: dict | None = None) -> list[str]:
     if facts["kernel_faults"] is None:
         lines.append("• kernel log: not readable by this user; crash dumps and reboots are still watched")
     lines.append(_secret_line(facts["secret_expires"], now))
+    if daily is not None and daily.get("questions") is not None:
+        lines += _question_lines(daily["questions"])
     last = state.get("last_run")
     lines.append(f"• last 5-minute check: {_ago(now - last)} ago" if last else "• last 5-minute check: never")
     return lines
@@ -305,6 +326,76 @@ def _container_memory(root: Path, cid: str) -> dict | None:
         return {"used": current - inactive, "limit": None if limit == "max" else int(limit)}
     except (OSError, ValueError, KeyError):
         return None
+
+
+def _question_lines(q: dict) -> list[str]:
+    if "error" in q:
+        return [f"• questions: could not read Phoenix ({q['error']})"]
+    window = "last 72 h, since Friday" if q["window_h"] == 72 else f"last {q['window_h']} h"
+    c = q["counts"]
+    total = sum(c.values())
+    if not total:
+        return [f"• questions ({window}): none"]
+    parts = [(c["answered"], "answered"), (c["no_policy"], "no policy found"),
+             (c["policy_list"], "policy list" if c["policy_list"] == 1 else "policy lists"),
+             (c["other"], "other reply" if c["other"] == 1 else "other replies"),
+             (c["unavailable"], "unavailable"), (c["failed"], "failed")]
+    flag = "⚠️ " if c["unavailable"] or c["failed"] else ""
+    lines = [f"• {flag}questions ({window}): {total} — " + ", ".join(f"{n} {label}" for n, label in parts if n)]
+    if q["times"]:
+        lines.append(f"• answer time: typical {round(statistics.median(q['times']))} s, "
+                     f"slowest {round(max(q['times']))} s (queue included)")
+    return lines
+
+
+def _phoenix_time(value: str) -> float:
+    """Phoenix writes span times in UTC without a zone ("2026-12-15T15:03:22.667093");
+    a 'Z' or an offset is accepted too. fromisoformat rejects 'Z' before 3.11."""
+    t = datetime.fromisoformat(value[:-1] if value.endswith("Z") else value)
+    return (t if t.tzinfo else t.replace(tzinfo=timezone.utc)).timestamp()
+
+
+def _waited(span: dict, attrs: dict) -> float | None:
+    """Seconds the person waited: the queue, then the span. None when the span's
+    times cannot be read; an absent or non-numeric queue wait counts as 0."""
+    try:
+        took = _phoenix_time(span["end_time"]) - _phoenix_time(span["start_time"])
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return None
+    wait = attrs.get(WAIT_ATTR)
+    return took + (wait / 1000 if isinstance(wait, (int, float)) and not isinstance(wait, bool) else 0.0)
+
+
+def collect_questions(opener, now: float, base: str = PHOENIX_URL) -> dict:
+    """The questions of the last 24 h (72 h on a Monday, so the weekend is counted
+    once) by what happened to them, and how long each answered or no-policy one
+    took, queue included. A span also holds the question and the asker's name:
+    only the outcome, the two times and the queue wait are read from it."""
+    hours = 72 if datetime.fromtimestamp(now, timezone.utc).weekday() == 0 else 24
+    counts = dict.fromkeys(("answered", "no_policy", "policy_list", "other", "unavailable", "failed"), 0)
+    times = []
+    query = {"name": PHOENIX_SPAN, "limit": PHOENIX_PAGE,
+             "start_time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - hours * 3600)),
+             "end_time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))}
+    try:
+        for _ in range(PHOENIX_MAX_PAGES):
+            url = f"{base}/v1/projects/{PHOENIX_PROJECT}/spans?{urllib.parse.urlencode(query)}"
+            with opener(urllib.request.Request(url, method="GET"), timeout=20) as response:
+                body = json.load(response)
+            for span in body["data"]:
+                attrs = span.get("attributes") or {}
+                outcome = attrs.get(OUTCOME_ATTR)
+                bucket = "failed" if outcome is None else OUTCOME_BUCKETS.get(outcome, "other")
+                counts[bucket] += 1
+                waited = _waited(span, attrs) if bucket in TIMED_BUCKETS else None
+                if waited is not None:
+                    times.append(waited)
+            if not body.get("next_cursor"):
+                return {"window_h": hours, "counts": counts, "times": times}
+            query["cursor"] = body["next_cursor"]
+    except Exception as e:  # any failure is one summary line; the summary itself still goes out
+        return {"window_h": hours, "error": type(e).__name__}
+    return {"window_h": hours, "error": f"more than {PHOENIX_MAX_PAGES} pages"}
 
 
 def _days_left(expires: str | None, now: float) -> int | None:

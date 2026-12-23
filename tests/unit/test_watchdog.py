@@ -976,3 +976,156 @@ def test_memory_without_a_limit_says_so():
 def test_large_memory_is_shown_in_gib():
     mem = {"rag-bot-1": {"used": int(1.6 * GIB), "limit": 2 * GIB}}
     assert any("memory 1.6 GiB of 2.0 GiB (80%)" in l for l in wd.summary(make_facts(), {}, daily(mem)))
+
+
+# --- daily numbers: questions -------------------------------------------------
+# Read from Phoenix's REST API on the VM: one compliance_request span per
+# question, carrying its outcome and queue wait. The spans also carry the
+# question's text and the asker's name; neither may leave the watchdog.
+
+class JsonResponse(FakeResponse):
+    def __init__(self, body):
+        super().__init__(200)
+        self.body = body if isinstance(body, bytes) else json.dumps(body).encode()
+
+    def read(self, *args):
+        return self.body
+
+
+def phoenix(*pages, error=None):
+    def opener(request, timeout):
+        opener.urls.append(request.full_url)
+        if error:
+            raise error
+        return JsonResponse(pages[min(len(opener.urls), len(pages)) - 1])
+    opener.urls = []
+    return opener
+
+
+def span(outcome="answered", took=10.0, wait_ms=0, start="2026-10-24T09:00:00.000000"):
+    attrs = {"compliance_request.question": "SECRET-QUESTION about bonuses", "user.id": "Jane Doe",
+             "input.value": "SECRET-QUESTION about bonuses"}
+    if wait_ms is not None:
+        attrs["compliance_request.queue_wait_ms"] = wait_ms
+    if outcome is not None:
+        attrs["compliance_request.outcome"] = outcome
+    end = (datetime.fromisoformat(start) + timedelta(seconds=took)).isoformat()
+    return {"name": "compliance_request", "start_time": start, "end_time": end, "attributes": attrs}
+
+
+def page(*spans, cursor=None):
+    return {"data": list(spans), "next_cursor": cursor}
+
+
+ALL_OUTCOMES = ["answered", "answered", "answered", "escalated", "escalated_ungrounded", "policy_list",
+                "greeting", "unintelligible", "something_new", "unavailable", None]
+
+
+def test_questions_are_counted_by_what_happened_to_them():
+    q = wd.collect_questions(phoenix(page(*[span(o) for o in ALL_OUTCOMES])), NOW)
+    assert q["counts"] == {"answered": 3, "no_policy": 2, "policy_list": 1, "other": 3, "unavailable": 1, "failed": 1}
+
+
+def test_answer_time_is_what_the_person_waited():
+    spans = [span("answered", took=10, wait_ms=4000), span("escalated", took=30), span("greeting", took=2)]
+    assert sorted(wd.collect_questions(phoenix(page(*spans)), NOW)["times"]) == [14.0, 30.0]
+
+
+@pytest.mark.parametrize("wait_ms", [None, "soon"])
+def test_a_missing_or_odd_queue_wait_counts_as_zero(wait_ms):
+    assert wd.collect_questions(phoenix(page(span(took=10, wait_ms=wait_ms))), NOW)["times"] == [10.0]
+
+
+def test_a_span_with_unreadable_times_is_counted_but_not_timed():
+    bad = dict(span(), end_time=None)
+    q = wd.collect_questions(phoenix(page(bad, span(took=5))), NOW)
+    assert q["counts"]["answered"] == 2 and q["times"] == [5.0]
+
+
+def test_it_asks_phoenix_only_for_question_spans_of_the_last_day():
+    opener = phoenix(page())
+    q = wd.collect_questions(opener, NOW)  # NOW is Sunday 2026-10-25
+    url = opener.urls[0]
+    assert url.startswith("http://localhost:6006/v1/projects/compliance-bot/spans?")
+    assert "name=compliance_request" in url and "limit=1000" in url
+    assert "start_time=2026-10-24T" in url and "end_time=2026-10-25T" in url
+    assert q["window_h"] == 24
+
+
+def test_monday_counts_the_weekend():
+    opener = phoenix(page())
+    assert wd.collect_questions(opener, NOW + 86400)["window_h"] == 72
+    assert "start_time=2026-10-23T" in opener.urls[0]
+
+
+def test_every_page_is_read():
+    opener = phoenix(page(span(), cursor="abc"), page(span()))
+    assert wd.collect_questions(opener, NOW)["counts"]["answered"] == 2
+    assert "cursor=abc" in opener.urls[1]
+
+
+@pytest.mark.parametrize("opener, error", [
+    (phoenix(error=urllib.error.URLError("refused")), "URLError"),
+    (phoenix(error=urllib.error.HTTPError("u", 404, "Not Found", {}, None)), "HTTPError"),
+    (phoenix(b"<html>not json</html>"), "JSONDecodeError"),
+    (phoenix({"rows": []}), "KeyError"),
+])
+def test_a_phoenix_failure_is_reported_not_raised(opener, error):
+    assert wd.collect_questions(opener, NOW) == {"window_h": 24, "error": error}
+
+
+def test_endless_pages_stop_with_an_error():
+    q = wd.collect_questions(phoenix(page(span(), cursor="again")), NOW)
+    assert q["error"] == f"more than {wd.PHOENIX_MAX_PAGES} pages"
+
+
+def test_phoenix_times_with_and_without_a_zone_agree():
+    a = wd._phoenix_time("2026-12-22T09:00:00.500000")
+    assert a == wd._phoenix_time("2026-12-22T09:00:00.500000Z") == wd._phoenix_time("2026-12-22T09:00:00.500000+00:00")
+    assert a == datetime(2026, 12, 22, 9, 0, 0, 500000, tzinfo=timezone.utc).timestamp()
+
+
+def questions(window_h=24, times=(), **counts):
+    base = {"answered": 0, "no_policy": 0, "policy_list": 0, "other": 0, "unavailable": 0, "failed": 0}
+    return {"window_h": window_h, "counts": {**base, **counts}, "times": list(times)}
+
+
+def test_the_summary_counts_the_questions():
+    q = questions(answered=25, no_policy=6, other=2, times=[14.0, 30.0, 41.4])
+    lines = wd.summary(make_facts(), {}, daily(questions=q))
+    assert "• questions (last 24 h): 33 — 25 answered, 6 no policy found, 2 other replies" in lines
+    assert "• answer time: typical 30 s, slowest 41 s (queue included)" in lines
+
+
+def test_trouble_in_the_questions_is_flagged():
+    lines = wd.summary(make_facts(), {}, daily(questions=questions(answered=3, unavailable=1, failed=1, policy_list=2)))
+    assert "• ⚠️ questions (last 24 h): 7 — 3 answered, 2 policy lists, 1 unavailable, 1 failed" in lines
+
+
+def test_a_quiet_day_has_no_answer_time():
+    lines = wd.summary(make_facts(), {}, daily(questions=questions()))
+    assert "• questions (last 24 h): none" in lines
+    assert not any("answer time" in l for l in lines)
+
+
+def test_monday_says_what_it_counted():
+    lines = wd.summary(make_facts(), {}, daily(questions=questions(window_h=72, answered=1, times=[9.0])))
+    assert "• questions (last 72 h, since Friday): 1 — 1 answered" in lines
+
+
+def test_a_phoenix_failure_is_one_line():
+    lines = wd.summary(make_facts(), {}, daily(questions={"window_h": 24, "error": "URLError"}))
+    assert "• questions: could not read Phoenix (URLError)" in lines
+
+
+def test_no_question_text_or_name_leaves_the_watchdog():
+    q = wd.collect_questions(phoenix(page(*[span(o) for o in ALL_OUTCOMES])), NOW)
+    out = json.dumps(q) + "\n".join(wd.summary(make_facts(), {}, daily(questions=q)))
+    assert "SECRET-QUESTION" not in out and "Jane Doe" not in out
+
+
+def test_the_phoenix_fields_it_reads_still_exist_in_the_bot():
+    """A rename in the bot would make every day read 'none' in silence."""
+    bot = (Path(wd.__file__).resolve().parent.parent / "channels/teams/bot.py").read_text(encoding="utf-8")
+    for literal in (wd.PHOENIX_SPAN, wd.OUTCOME_ATTR, wd.WAIT_ATTR):
+        assert f'"{literal}"' in bot
